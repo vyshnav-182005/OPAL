@@ -4,5 +4,6 @@ jg-metamon/
 # Python environment
 .venv/
 
-# Generated cache
+# Dataset and cache
 metamon_cache/
+parsed-replays/
