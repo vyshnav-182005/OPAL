@@ -1,0 +1,8 @@
+# External repository
+jg-metamon/
+
+# Python environment
+.venv/
+
+# Generated cache
+metamon_cache/

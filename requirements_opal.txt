@@ -1,0 +1,30 @@
+# OPAL Requirements - Install in order
+
+# Core dependencies
+torch>=2.0.0
+numpy>=1.24.0
+pyarrow>=14.0.0
+
+# Metamon (install from local jg-metamon folder)
+# pip install -e ./jg-metamon
+
+# HuggingFace Hub (for dataset downloads)
+huggingface_hub>=0.20.0
+
+# Optional: for logging and monitoring
+# wandb>=0.16.0
+
+# Optional: for LLM integration (choose one)
+# openai>=1.0.0          # For GPT-4o API
+# anthropic>=0.8.0       # For Claude API
+# transformers>=4.36.0   # For local LLMs (Llama, Qwen, etc.)
+# accelerate>=0.25.0     # For local LLM inference
+
+# Optional: for vector memory
+# faiss-cpu>=1.7.4       # CPU version
+# faiss-gpu>=1.7.4       # GPU version (requires CUDA)
+# chromadb>=0.4.0        # Alternative vector DB
+
+# Development
+# jupyter>=1.0.0
+# ipykernel>=6.27.0
