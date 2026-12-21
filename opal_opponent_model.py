@@ -1,21 +1,38 @@
 """
 OPAL Opponent Behaviour Model
 =============================
-Trains a sequence model to predict opponent actions from parsed replay trajectories.
-Uses Metamon's ParsedReplayDataset (tokenized observations).
+Trains a sequence model to predict a player's next action from parsed replay
+trajectories (Metamon ParsedReplayDataset, tokenized DefaultObservationSpace).
+
+Input per turn (from TokenizedObservationSpace):
+    obs["text_tokens"]  -> int array [87]  (fixed layout: active mon, 4 moves,
+                                            5 bench mons, opponent, field, prev moves)
+    obs["numbers"]      -> float array [48]
+Each token is embedded together with a learned "slot" embedding (its position
+inside the turn), so the model knows *which* move / bench slot a token belongs to.
+Turn vectors are then fed to a causal transformer over the battle history.
+
+Run (inside WSL, from the OPAL folder):
+    export METAMON_CACHE_DIR=/mnt/c/Users/vyshn/Projects/Datasets/metamon_cache
+    .venv/bin/python opal_opponent_model.py --output-dir opal_checkpoints/opponent_model_v2
 """
 
 import os
 import sys
+import copy
+import zlib
+import math
 import argparse
 import json
 from pathlib import Path
 from typing import Dict, List, Tuple, Optional
 
+os.environ.setdefault("METAMON_ALLOW_ANY_POKE_ENV", "True")
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.data import DataLoader, Dataset, random_split
+from torch.utils.data import DataLoader, Dataset
 import numpy as np
 from tqdm import tqdm
 
@@ -28,7 +45,7 @@ try:
     from metamon.data import ParsedReplayDataset
     from metamon.interface import (
         DefaultObservationSpace, DefaultActionSpace, DefaultShapedReward,
-        TokenizedObservationSpace
+        TokenizedObservationSpace,
     )
     from metamon.tokenizer import get_tokenizer
 except ImportError as e:
@@ -37,142 +54,153 @@ except ImportError as e:
     sys.exit(1)
 
 
+NUM_TEXT_TOKENS = 87   # DefaultObservationSpace().tokenizable["text"]
+NUM_NUMBERS = 48       # DefaultObservationSpace numerical features
+NUM_REAL_ACTIONS = 9   # gen1-4: 0-3 = move slots, 4-8 = switch slots (9-12 unused)
+MASK_VALUE = -1e9      # finite (not -inf) so label smoothing / bf16 stay NaN-free
+
+
 # ============================================================
-# 1. DATASET WRAPPER — converts Metamon dataset to opponent-model format
+# 1. DATASET WRAPPER
 # ============================================================
+
+def battle_id_from_path(path: str) -> str:
+    """'178112-gen4ou-2376180226_1389_p1_vs_p2_05-31-2025_WIN.json.lz4' -> '178112-gen4ou-2376180226'.
+    Both players' perspectives of one battle share this id."""
+    return os.path.basename(path).split("_")[0]
+
+
+def split_by_battle(base: ParsedReplayDataset, val_split: float, seed: int,
+                    max_battles: Optional[int] = None) -> Tuple[ParsedReplayDataset, ParsedReplayDataset]:
+    """Split files so both perspectives of a battle land on the same side (no train/val leakage)."""
+    files = list(base.filenames)
+    if max_battles is not None and max_battles < len(files):
+        rng = np.random.default_rng(seed)
+        files = [files[i] for i in rng.choice(len(files), max_battles, replace=False)]
+    threshold = int(val_split * 10_000)
+    train_files, val_files = [], []
+    for f in files:
+        h = zlib.crc32(f"{seed}:{battle_id_from_path(f)}".encode()) % 10_000
+        (val_files if h < threshold else train_files).append(f)
+    train_ds, val_ds = copy.copy(base), copy.copy(base)
+    train_ds.filenames, val_ds.filenames = train_files, val_files
+    return train_ds, val_ds
+
 
 class OpponentModelDataset(Dataset):
     """
-    Wraps ParsedReplayDataset to yield (obs, opponent_action, legal_mask) per timestep.
-    Filters out missing/unrecoverable actions.
+    Wraps ParsedReplayDataset and yields per-battle tensors:
+        tokens [T, 87] (shifted +1 so unknown=-1 -> 0), numbers [T, 48],
+        actions [T], legal_mask [T, A], valid_mask [T].
+    No up-front pass over the data: missing actions are handled by valid_mask.
+    Battles that fail to load return None and are skipped by the collate fn.
     """
-    def __init__(
-        self,
-        metamon_dataset: ParsedReplayDataset,
-        max_seq_len: int = 256,
-        min_seq_len: int = 10,
-    ):
+    def __init__(self, metamon_dataset: ParsedReplayDataset):
         self.metamon_dataset = metamon_dataset
-        self.max_seq_len = max_seq_len
-        self.min_seq_len = min_seq_len
-        self.valid_indices = self._filter_valid_battles()
-        print(f"✅ OpponentModelDataset: {len(self.valid_indices)} valid battles (from {len(metamon_dataset)} total)")
-
-    def _filter_valid_battles(self) -> List[int]:
-        """Keep battles with enough non-missing opponent actions."""
-        valid = []
-        for idx in range(len(self.metamon_dataset)):
-            try:
-                obs_dict, action_dict, rewards, dones = self.metamon_dataset[idx]
-                missing = action_dict["missing"]  # [seq_len] bool
-                chosen = action_dict["chosen"]    # [seq_len] int
-                legal = action_dict["legal"]      # [seq_len] Set[int]
-
-                # Count non-missing opponent actions
-                valid_steps = sum(1 for m, c in zip(missing, chosen) if not m and c >= 0)
-                if valid_steps >= self.min_seq_len:
-                    valid.append(idx)
-            except Exception:
-                continue
-        return valid
+        self.action_dim = metamon_dataset.action_space.gym_space.n
 
     def __len__(self) -> int:
-        return len(self.valid_indices)
+        return len(self.metamon_dataset)
 
-    def __getitem__(self, idx: int) -> Dict:
-        real_idx = self.valid_indices[idx]
-        obs_dict, action_dict, rewards, dones = self.metamon_dataset[real_idx]
+    def __getitem__(self, idx: int) -> Optional[Dict]:
+        try:
+            obs_dict, action_dict, _, _ = self.metamon_dataset[idx]
+        except Exception as e:  # corrupt / unparsable file
+            print(f"⚠️  Skipping {self.metamon_dataset.filenames[idx]}: {type(e).__name__}: {e}")
+            return None
 
-        seq_len = len(action_dict["chosen"])
-        seq_len = min(seq_len, self.max_seq_len)
+        chosen = action_dict["chosen"]
+        seq_len = len(chosen)
+        if seq_len == 0:
+            return None
 
-        # --- Observations ---
-        # obs_dict has "text" (List[str]) and "numerical" (List[np.ndarray])
-        text_obs = obs_dict["text"][:seq_len]
-        num_obs = obs_dict["numerical"][:seq_len]  # List[np.ndarray]
+        # obs has one more entry than actions (final state); obs[t] pairs with action[t]
+        tokens = np.stack(obs_dict["text_tokens"][:seq_len]).astype(np.int64) + 1  # -1 (unknown) -> 0
+        tokens = np.clip(tokens, 0, None)
+        numbers = np.stack(obs_dict["numbers"][:seq_len]).astype(np.float32)
 
-        # --- Targets: opponent actions ---
-        opponent_actions = action_dict["chosen"][:seq_len]      # List[int]
-        legal_actions = action_dict["legal"][:seq_len]          # List[Set[int]]
-        missing = action_dict["missing"][:seq_len]              # List[bool]
-
-        # Build legal mask tensor [seq_len, action_dim]
-        action_dim = self.metamon_dataset.action_space.n
-        legal_mask = torch.zeros(seq_len, action_dim, dtype=torch.bool)
-        for t, legal_set in enumerate(legal_actions):
+        legal_mask = torch.zeros(seq_len, self.action_dim, dtype=torch.bool)
+        for t, legal_set in enumerate(action_dict["legal"]):
             for a in legal_set:
-                if 0 <= a < action_dim:
+                if 0 <= a < self.action_dim:
                     legal_mask[t, a] = True
 
-        # Mask for valid (non-missing) timesteps
-        valid_mask = torch.tensor([not m for m in missing], dtype=torch.bool)
-
+        actions = torch.tensor(chosen, dtype=torch.long)
+        valid = [
+            (not m) and 0 <= c < self.action_dim and bool(legal_mask[t, c])
+            for t, (m, c) in enumerate(zip(action_dict["missing"], chosen))
+        ]
         return {
-            "text": text_obs,                    # List[str] length seq_len
-            "numerical": num_obs,                # List[np.ndarray] length seq_len
-            "opponent_actions": torch.tensor(opponent_actions, dtype=torch.long),  # [seq_len]
-            "legal_mask": legal_mask,            # [seq_len, action_dim]
-            "valid_mask": valid_mask,            # [seq_len] bool
+            "tokens": torch.from_numpy(tokens),         # [T, 87]
+            "numbers": torch.from_numpy(numbers),       # [T, 48]
+            "actions": actions,                         # [T]
+            "legal_mask": legal_mask,                   # [T, A]
+            "valid_mask": torch.tensor(valid, dtype=torch.bool),  # [T]
             "seq_len": seq_len,
         }
 
 
-def collate_opponent_batch(batch: List[Dict]) -> Dict:
-    """Pads variable-length sequences in a batch."""
-    max_len = max(item["seq_len"] for item in batch)
-    batch_size = len(batch)
+def collate_opponent_batch(batch: List[Optional[Dict]]) -> Optional[Dict]:
+    batch = [b for b in batch if b is not None]
+    if not batch:
+        return None
+    B = len(batch)
+    T = max(b["seq_len"] for b in batch)
+    A = batch[0]["legal_mask"].shape[1]
 
-    # Get dimensions from first item
-    num_dim = batch[0]["numerical"][0].shape[0] if batch[0]["numerical"] else 0
-    action_dim = batch[0]["legal_mask"].shape[1]
-
-    # Padded tensors
-    padded_numerical = torch.zeros(batch_size, max_len, num_dim, dtype=torch.float32)
-    padded_opponent_actions = torch.full((batch_size, max_len), -1, dtype=torch.long)
-    padded_legal_mask = torch.zeros(batch_size, max_len, action_dim, dtype=torch.bool)
-    padded_valid_mask = torch.zeros(batch_size, max_len, dtype=torch.bool)
-    attention_mask = torch.zeros(batch_size, max_len, dtype=torch.bool)
-    text_batch = []
-
-    for i, item in enumerate(batch):
-        seq_len = item["seq_len"]
-        # Numerical observations
-        if seq_len > 0:
-            padded_numerical[i, :seq_len] = torch.tensor(np.stack(item["numerical"]), dtype=torch.float32)
-        # Opponent actions
-        padded_opponent_actions[i, :seq_len] = item["opponent_actions"]
-        # Legal mask
-        padded_legal_mask[i, :seq_len] = item["legal_mask"]
-        # Valid mask (non-missing)
-        padded_valid_mask[i, :seq_len] = item["valid_mask"]
-        # Attention mask (for transformer)
-        attention_mask[i, :seq_len] = True
-        # Text (keep as list of lists for tokenization later if needed)
-        text_batch.append(item["text"])
-
+    tokens = torch.zeros(B, T, NUM_TEXT_TOKENS, dtype=torch.long)
+    numbers = torch.zeros(B, T, NUM_NUMBERS, dtype=torch.float32)
+    actions = torch.full((B, T), -1, dtype=torch.long)
+    legal = torch.zeros(B, T, A, dtype=torch.bool)
+    valid = torch.zeros(B, T, dtype=torch.bool)
+    attn = torch.zeros(B, T, dtype=torch.bool)
+    for i, b in enumerate(batch):
+        L = b["seq_len"]
+        tokens[i, :L] = b["tokens"]
+        numbers[i, :L] = b["numbers"]
+        actions[i, :L] = b["actions"]
+        legal[i, :L] = b["legal_mask"]
+        valid[i, :L] = b["valid_mask"]
+        attn[i, :L] = True
+    # padded steps get one legal action so masked logits never become all -1e9
+    legal[~attn] = False
+    legal[..., 0] |= ~attn
     return {
-        "numerical": padded_numerical,              # [B, T, num_dim]
-        "opponent_actions": padded_opponent_actions, # [B, T]
-        "legal_mask": padded_legal_mask,            # [B, T, action_dim]
-        "valid_mask": padded_valid_mask,            # [B, T]
-        "attention_mask": attention_mask,           # [B, T]
-        "text": text_batch,                         # List[List[str]]
+        "tokens": tokens, "numbers": numbers, "actions": actions,
+        "legal_mask": legal, "valid_mask": valid & attn, "attention_mask": attn,
     }
 
 
 # ============================================================
-# 2. MODEL — Causal Transformer for action prediction
+# 2. MODEL
 # ============================================================
 
+class TurnEncoder(nn.Module):
+    """Embeds one turn: token embedding + slot (position-in-turn) embedding, flattened,
+    concatenated with the 48 numerical features, projected to d_model."""
+    def __init__(self, vocab_size: int, d_model: int, tok_dim: int = 32, dropout: float = 0.1):
+        super().__init__()
+        self.tok_emb = nn.Embedding(vocab_size + 1, tok_dim, padding_idx=0)  # +1: index 0 = unknown/pad
+        self.slot_emb = nn.Parameter(torch.randn(NUM_TEXT_TOKENS, tok_dim) * 0.02)
+        self.proj = nn.Sequential(
+            nn.Linear(NUM_TEXT_TOKENS * tok_dim + NUM_NUMBERS, 2 * d_model),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(2 * d_model, d_model),
+            nn.LayerNorm(d_model),
+        )
+
+    def forward(self, tokens: torch.Tensor, numbers: torch.Tensor) -> torch.Tensor:
+        e = self.tok_emb(tokens) + self.slot_emb          # [B, T, 87, tok_dim]
+        x = torch.cat([e.flatten(2), numbers], dim=-1)    # [B, T, 87*tok_dim + 48]
+        return self.proj(x)                               # [B, T, d_model]
+
+
 class OpponentTransformer(nn.Module):
-    """
-    Causal Transformer that predicts opponent's next action given battle history.
-    Input: numerical observations [B, T, num_dim]
-    Output: action logits [B, T, action_dim]
-    """
+    """Turn encoder -> causal transformer over the battle -> action logits."""
     def __init__(
         self,
-        num_dim: int,
+        vocab_size: int,
         action_dim: int,
         d_model: int = 256,
         n_heads: int = 8,
@@ -180,486 +208,354 @@ class OpponentTransformer(nn.Module):
         d_ff: int = 1024,
         dropout: float = 0.1,
         max_seq_len: int = 512,
+        tok_dim: int = 32,
     ):
         super().__init__()
-        self.num_dim = num_dim
         self.action_dim = action_dim
-        self.d_model = d_model
-
-        # Input projection
-        self.input_proj = nn.Linear(num_dim, d_model)
-
-        # Positional encoding
+        self.turn_encoder = TurnEncoder(vocab_size, d_model, tok_dim, dropout)
         self.pos_encoding = nn.Parameter(torch.randn(max_seq_len, d_model) * 0.02)
-
-        # Transformer encoder (causal)
-        encoder_layer = nn.TransformerEncoderLayer(
-            d_model=d_model,
-            nhead=n_heads,
-            dim_feedforward=d_ff,
-            dropout=dropout,
-            batch_first=True,
-            activation="gelu",
-            norm_first=True,
+        layer = nn.TransformerEncoderLayer(
+            d_model=d_model, nhead=n_heads, dim_feedforward=d_ff, dropout=dropout,
+            batch_first=True, activation="gelu", norm_first=True,
         )
-        self.transformer = nn.TransformerEncoder(encoder_layer, num_layers=n_layers)
-
-        # Output head
+        self.transformer = nn.TransformerEncoder(layer, num_layers=n_layers, enable_nested_tensor=False)
+        self.final_norm = nn.LayerNorm(d_model)
         self.action_head = nn.Linear(d_model, action_dim)
+        self.register_buffer(
+            "causal_mask", torch.triu(torch.ones(max_seq_len, max_seq_len), diagonal=1).bool(),
+            persistent=False,
+        )
 
-        # Causal mask buffer
-        self.register_buffer("causal_mask", self._generate_causal_mask(max_seq_len))
-
-    def _generate_causal_mask(self, size: int) -> torch.Tensor:
-        """Upper-triangular mask for causal attention."""
-        mask = torch.triu(torch.ones(size, size), diagonal=1).bool()
-        return mask
-
-    def forward(
-        self,
-        numerical: torch.Tensor,           # [B, T, num_dim]
-        attention_mask: torch.Tensor,      # [B, T] bool (True = valid)
-    ) -> torch.Tensor:                     # [B, T, action_dim]
-        B, T, _ = numerical.shape
-        device = numerical.device
-
-        # Project input
-        x = self.input_proj(numerical)                    # [B, T, d_model]
-        x = x + self.pos_encoding[:T].unsqueeze(0)        # Add positional encoding
-
-        # Causal mask for this sequence length
-        causal_mask = self.causal_mask[:T, :T].to(device)  # [T, T]
-
-        # Key padding mask: True = ignore (pad positions)
-        key_padding_mask = ~attention_mask                 # [B, T]
-
-        # Transformer
-        x = self.transformer(
-            x,
-            mask=causal_mask,
-            src_key_padding_mask=key_padding_mask,
-        )  # [B, T, d_model]
-
-        # Action logits
-        logits = self.action_head(x)                       # [B, T, action_dim]
-        return logits
+    def forward(self, tokens, numbers, attention_mask) -> torch.Tensor:
+        T = tokens.shape[1]
+        x = self.turn_encoder(tokens, numbers) + self.pos_encoding[:T].unsqueeze(0)
+        x = self.transformer(x, mask=self.causal_mask[:T, :T], src_key_padding_mask=~attention_mask)
+        return self.action_head(self.final_norm(x))       # [B, T, A]
 
 
 # ============================================================
-# 3. LOSS — Masked cross-entropy with legal-action masking
+# 3. LOSS + METRICS
 # ============================================================
 
-def opponent_loss(
-    logits: torch.Tensor,           # [B, T, action_dim]
-    targets: torch.Tensor,          # [B, T] (opponent actions, -1 for pad)
-    legal_mask: torch.Tensor,       # [B, T, action_dim] bool
-    valid_mask: torch.Tensor,       # [B, T] bool (non-missing)
-) -> Tuple[torch.Tensor, Dict]:
-    """
-    Computes cross-entropy only on valid timesteps, masking illegal actions.
-    """
-    B, T, A = logits.shape
+def opponent_loss(logits, targets, legal_mask, valid_mask, label_smoothing: float = 0.0):
+    """Cross-entropy on valid (non-missing, non-pad) steps with illegal actions masked out.
+    Returns loss plus the masked logits/targets of the valid steps for metric accumulation."""
+    A = logits.shape[-1]
+    logits = logits.float().masked_fill(~legal_mask, MASK_VALUE)
+    sel = valid_mask
+    lv, tv = logits[sel], targets[sel]
+    if tv.numel() == 0:
+        return logits.sum() * 0.0, lv, tv
+    if label_smoothing > 0:
+        # smooth only over legal actions
+        lm = legal_mask[sel].float()
+        logp = F.log_softmax(lv, dim=-1)
+        nll = -logp.gather(1, tv[:, None]).squeeze(1)
+        smooth = -(logp * lm).sum(-1) / lm.sum(-1).clamp(min=1)
+        loss = ((1 - label_smoothing) * nll + label_smoothing * smooth).mean()
+    else:
+        loss = F.cross_entropy(lv, tv)
+    return loss, lv, tv
 
-    # Flatten
-    logits_flat = logits.view(-1, A)           # [B*T, A]
-    targets_flat = targets.view(-1)            # [B*T]
-    legal_flat = legal_mask.view(-1, A)        # [B*T, A]
-    valid_flat = valid_mask.view(-1)           # [B*T]
 
-    # Valid positions: not padding AND not missing
-    valid_positions = valid_flat & (targets_flat >= 0)
+class MetricTracker:
+    def __init__(self, action_dim: int):
+        self.A = action_dim
+        self.loss_sum = 0.0
+        self.n = 0
+        self.correct = 0
+        self.top3 = 0
+        self.move_n = self.move_correct = 0
+        self.switch_n = self.switch_correct = 0
+        self.conf = torch.zeros(action_dim, action_dim, dtype=torch.long)  # [true, pred]
 
-    if valid_positions.sum() == 0:
-        return torch.tensor(0.0, device=logits.device, requires_grad=True), {"loss": 0.0, "valid_tokens": 0}
+    @torch.no_grad()
+    def update(self, loss: float, lv: torch.Tensor, tv: torch.Tensor):
+        n = tv.numel()
+        if n == 0:
+            return
+        pred = lv.argmax(-1)
+        hit = pred == tv
+        k = min(3, lv.shape[-1])
+        self.loss_sum += loss * n
+        self.n += n
+        self.correct += hit.sum().item()
+        self.top3 += (lv.topk(k, -1).indices == tv[:, None]).any(-1).sum().item()
+        is_move = tv < 4
+        self.move_n += is_move.sum().item()
+        self.move_correct += hit[is_move].sum().item()
+        self.switch_n += (~is_move).sum().item()
+        self.switch_correct += hit[~is_move].sum().item()
+        idx = (tv * self.A + pred).cpu()
+        self.conf += torch.bincount(idx, minlength=self.A * self.A).view(self.A, self.A)
 
-    # Mask illegal actions with -inf before softmax
-    logits_masked = logits_flat.masked_fill(~legal_flat, float('-inf'))
+    def summary(self) -> Dict:
+        tp = self.conf.diag().float()
+        fp = self.conf.sum(0).float() - tp
+        fn = self.conf.sum(1).float() - tp
+        f1 = (2 * tp / (2 * tp + fp + fn).clamp(min=1)).tolist()
+        real = f1[:NUM_REAL_ACTIONS]
+        return {
+            "loss": self.loss_sum / max(self.n, 1),
+            "accuracy": self.correct / max(self.n, 1),
+            "top3_accuracy": self.top3 / max(self.n, 1),
+            "move_accuracy": self.move_correct / max(self.move_n, 1),
+            "switch_accuracy": self.switch_correct / max(self.switch_n, 1),
+            "macro_f1": sum(real) / len(real),
+            "per_action_f1": [round(x, 4) for x in real],
+            "tokens": self.n,
+        }
 
-    # Cross-entropy on valid positions only
-    loss = F.cross_entropy(
-        logits_masked[valid_positions],
-        targets_flat[valid_positions],
-        reduction="mean",
-    )
 
-    # Accuracy on valid positions
-    with torch.no_grad():
-        preds = logits_masked.argmax(dim=-1)
-        correct = (preds[valid_positions] == targets_flat[valid_positions]).float().mean().item()
-
-    return loss, {
-        "loss": loss.item(),
-        "accuracy": correct,
-        "valid_tokens": valid_positions.sum().item(),
-    }
+def format_metrics(m: Dict) -> str:
+    return (f"Loss={m['loss']:.4f} Acc={m['accuracy']:.4f} Top3={m['top3_accuracy']:.4f} "
+            f"MoveAcc={m['move_accuracy']:.4f} SwitchAcc={m['switch_accuracy']:.4f} "
+            f"MacroF1={m['macro_f1']:.4f}")
 
 
 # ============================================================
-# 4. TRAINING / EVALUATION LOOPS
+# 4. TRAIN / EVAL LOOPS
 # ============================================================
 
-def train_one_epoch(
-    model: nn.Module,
-    loader: DataLoader,
-    optimizer: torch.optim.Optimizer,
-    device: torch.device,
-    scheduler=None,
-    grad_clip: float = 1.0,
-) -> Dict:
+def _to(batch, device):
+    return {k: v.to(device, non_blocking=True) for k, v in batch.items()}
+
+
+def train_one_epoch(model, loader, optimizer, device, scheduler, args) -> Dict:
     model.train()
-    total_loss = 0.0
-    total_acc = 0.0
-    total_tokens = 0
-    num_batches = 0
-
+    tracker = MetricTracker(model.action_dim)
+    use_amp = args.amp and device.type == "cuda"
     pbar = tqdm(loader, desc="Training", leave=False)
     for batch in pbar:
-        numerical = batch["numerical"].to(device)
-        targets = batch["opponent_actions"].to(device)
-        legal_mask = batch["legal_mask"].to(device)
-        valid_mask = batch["valid_mask"].to(device)
-        attention_mask = batch["attention_mask"].to(device)
-
-        optimizer.zero_grad()
-        logits = model(numerical, attention_mask)
-        loss, metrics = opponent_loss(logits, targets, legal_mask, valid_mask)
-
+        if batch is None:
+            continue
+        b = _to(batch, device)
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+            logits = model(b["tokens"], b["numbers"], b["attention_mask"])
+        loss, lv, tv = opponent_loss(logits, b["actions"], b["legal_mask"], b["valid_mask"], args.label_smoothing)
+        optimizer.zero_grad(set_to_none=True)
         loss.backward()
-        if grad_clip > 0:
-            torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+        if args.grad_clip > 0:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
         optimizer.step()
-        if scheduler:
-            scheduler.step()
-
-        total_loss += metrics["loss"] * metrics["valid_tokens"]
-        total_acc += metrics["accuracy"] * metrics["valid_tokens"]
-        total_tokens += metrics["valid_tokens"]
-        num_batches += 1
-
-        pbar.set_postfix({"loss": f"{metrics['loss']:.4f}", "acc": f"{metrics['accuracy']:.3f}"})
-
-    return {
-        "loss": total_loss / max(total_tokens, 1),
-        "accuracy": total_acc / max(total_tokens, 1),
-        "tokens": total_tokens,
-    }
+        scheduler.step()
+        tracker.update(loss.item(), lv.detach(), tv)
+        if tracker.n:
+            pbar.set_postfix({"loss": f"{tracker.loss_sum / tracker.n:.3f}",
+                              "acc": f"{tracker.correct / tracker.n:.3f}"})
+    return tracker.summary()
 
 
 @torch.no_grad()
-def evaluate(
-    model: nn.Module,
-    loader: DataLoader,
-    device: torch.device,
-) -> Dict:
+def evaluate(model, loader, device, args) -> Dict:
     model.eval()
-    total_loss = 0.0
-    total_acc = 0.0
-    total_tokens = 0
-
+    tracker = MetricTracker(model.action_dim)
+    use_amp = args.amp and device.type == "cuda"
     for batch in tqdm(loader, desc="Evaluating", leave=False):
-        numerical = batch["numerical"].to(device)
-        targets = batch["opponent_actions"].to(device)
-        legal_mask = batch["legal_mask"].to(device)
-        valid_mask = batch["valid_mask"].to(device)
-        attention_mask = batch["attention_mask"].to(device)
-
-        logits = model(numerical, attention_mask)
-        loss, metrics = opponent_loss(logits, targets, legal_mask, valid_mask)
-
-        total_loss += metrics["loss"] * metrics["valid_tokens"]
-        total_acc += metrics["accuracy"] * metrics["valid_tokens"]
-        total_tokens += metrics["valid_tokens"]
-
-    return {
-        "loss": total_loss / max(total_tokens, 1),
-        "accuracy": total_acc / max(total_tokens, 1),
-        "tokens": total_tokens,
-    }
+        if batch is None:
+            continue
+        b = _to(batch, device)
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+            logits = model(b["tokens"], b["numbers"], b["attention_mask"])
+        loss, lv, tv = opponent_loss(logits, b["actions"], b["legal_mask"], b["valid_mask"])
+        tracker.update(loss.item(), lv, tv)
+    return tracker.summary()
 
 
 # ============================================================
-# 5. MAIN — Setup, Train, Save
+# 5. DATA SETUP
 # ============================================================
 
-def get_action_dim(dataset: ParsedReplayDataset) -> int:
-    """Get action space size from Metamon dataset."""
-    return dataset.action_space.n
+def default_dset_root() -> Optional[str]:
+    cache = os.environ.get("METAMON_CACHE_DIR")
+    return os.path.join(cache, "parsed-replays") if cache else None
 
 
-def get_num_dim(dataset: ParsedReplayDataset) -> int:
-    """Get numerical observation dimension."""
-    sample = dataset[0]
-    return sample[0]["numerical"][0].shape[0]
+def build_dataloaders(args) -> Tuple[DataLoader, DataLoader, int, int]:
+    dset_root = args.dset_root or default_dset_root()
+    if dset_root is None or not os.path.isdir(os.path.join(dset_root, args.format)):
+        print(f"❌ Could not find parsed replays at {dset_root}/{args.format}. "
+              f"Set METAMON_CACHE_DIR or pass --dset-root.")
+        sys.exit(1)
 
-
-def build_dataloaders(
-    format_name: str = "gen4ou",
-    version: str = "v4",
-    max_seq_len: int = 256,
-    min_rating: int = 1300,
-    batch_size: int = 32,
-    num_workers: int = 4,
-    val_split: float = 0.1,
-    seed: int = 42,
-) -> Tuple[DataLoader, DataLoader, int, int]:
-    """Build train/val dataloaders for opponent modelling."""
-
-    print(f"📥 Loading ParsedReplayDataset: {format_name} v{version}...")
-
-    # Tokenized observations (fixed vocab, transformer-ready)
-    tokenizer = get_tokenizer("DefaultObservationSpace-v0")  # Gen 1-4 vocab
-    base_dataset = ParsedReplayDataset(
-        observation_space=TokenizedObservationSpace(
-            DefaultObservationSpace(),
-            tokenizer=tokenizer,
-        ),
+    print(f"📥 Loading ParsedReplayDataset: {args.format} from {dset_root}")
+    tokenizer = get_tokenizer(args.tokenizer)
+    base = ParsedReplayDataset(
+        observation_space=TokenizedObservationSpace(DefaultObservationSpace(), tokenizer=tokenizer),
         action_space=DefaultActionSpace(),
         reward_function=DefaultShapedReward(),
-        formats=[format_name],
-        max_seq_len=max_seq_len,
-        min_rating=min_rating,
-        shuffle=True,
+        dset_root=dset_root,
+        formats=[args.format],
+        max_seq_len=args.max_seq_len,
+        min_rating=args.min_rating,
+        shuffle=False,
     )
+    train_base, val_base = split_by_battle(base, args.val_split, args.seed, args.max_battles)
+    train_ds, val_ds = OpponentModelDataset(train_base), OpponentModelDataset(val_base)
 
-    print(f"📊 Raw ParsedReplayDataset: {len(base_dataset)} total battles")
-    print(f"   Format: {format_name}, Version: {version}")
-    print(f"   Max seq len: {max_seq_len}, Min rating: {min_rating}")
-    print(f"   Action space size: {base_dataset.action_space.n}")
+    common = dict(collate_fn=collate_opponent_batch, num_workers=args.num_workers,
+                  pin_memory=True, persistent_workers=args.num_workers > 0)
+    if args.num_workers > 0:
+        common["prefetch_factor"] = 4
+    train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, **common)
+    val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False, **common)
 
-    # Wrap for opponent modelling
-    opp_dataset = OpponentModelDataset(base_dataset, max_seq_len=max_seq_len)
+    action_dim = base.action_space.gym_space.n
+    vocab_size = len(tokenizer)
 
-    # Split by battle (not by timestep!) — already done by OpponentModelDataset
-    val_size = int(len(opp_dataset) * val_split)
-    train_size = len(opp_dataset) - val_size
-    train_dataset, val_dataset = random_split(
-        opp_dataset, [train_size, val_size],
-        generator=torch.Generator().manual_seed(seed)
-    )
+    print(f"\n{'=' * 60}")
+    print("📊 DATASET SUMMARY")
+    print(f"{'=' * 60}")
+    print(f"Files after rating filter (min_rating={args.min_rating}): {len(base.filenames):>10,}")
+    print(f"Train battles (perspectives):  {len(train_ds):>10,}")
+    print(f"Val battles (perspectives):    {len(val_ds):>10,}  (split by battle id)")
+    print(f"Train batches/epoch:           {len(train_loader):>10,}")
+    print(f"Tokenizer: {args.tokenizer} (vocab {vocab_size}), action dim {action_dim}")
 
-    train_loader = DataLoader(
-        train_dataset, batch_size=batch_size, shuffle=True,
-        collate_fn=collate_opponent_batch, num_workers=num_workers,
-        pin_memory=True, persistent_workers=num_workers > 0
-    )
-    val_loader = DataLoader(
-        val_dataset, batch_size=batch_size, shuffle=False,
-        collate_fn=collate_opponent_batch, num_workers=num_workers,
-        pin_memory=True, persistent_workers=num_workers > 0
-    )
-
-    action_dim = get_action_dim(base_dataset)
-    num_dim = get_num_dim(base_dataset)
-
-    # === DETAILED DATASET STATISTICS ===
-    print(f"\n{'='*60}")
-    print(f"📊 DATASET SIZE SUMMARY")
-    print(f"{'='*60}")
-    print(f"Raw battles (ParsedReplayDataset):     {len(base_dataset):>10,}")
-    print(f"Valid battles (OpponentModelDataset):  {len(opp_dataset):>10,}")
-    print(f"  → Filtered out:                      {len(base_dataset) - len(opp_dataset):>10,} ({(1 - len(opp_dataset)/len(base_dataset))*100:.1f}%)")
-    print(f"Train battles:                         {len(train_dataset):>10,}")
-    print(f"Val battles:                           {len(val_dataset):>10,}")
-    print(f"Train batches/epoch:                   {len(train_loader):>10,}")
-    print(f"Val batches/epoch:                     {len(val_loader):>10,}")
-    
-    # Estimate total timesteps (sample a few battles)
-    print(f"\n📈 ESTIMATED TIMESTEPS (per epoch):")
-    sample_size = min(100, len(train_dataset))
-    total_train_steps = 0
-    total_valid_steps = 0
-    for i in range(sample_size):
-        item = train_dataset[i]
-        seq_len = item["seq_len"]
-        valid_steps = item["valid_mask"].sum().item()
-        total_train_steps += seq_len
-        total_valid_steps += valid_steps
-    avg_seq_len = total_train_steps / sample_size
-    avg_valid_steps = total_valid_steps / sample_size
-    est_train_timesteps = avg_seq_len * len(train_dataset)
-    est_valid_timesteps = avg_valid_steps * len(val_dataset)
-    est_train_valid = avg_valid_steps * len(train_dataset)
-    
-    print(f"  Avg sequence length (sampled):       {avg_seq_len:>10.1f}")
-    print(f"  Avg valid (non-missing) steps:       {avg_valid_steps:>10.1f}")
-    print(f"  Est. train timesteps/epoch:          {est_train_timesteps:>10,.0f}")
-    print(f"  Est. train VALID timesteps/epoch:    {est_train_valid:>10,.0f}")
-    print(f"  Est. val timesteps/epoch:            {est_valid_timesteps:>10,.0f}")
-    print(f"  Est. val VALID timesteps/epoch:      {avg_valid_steps * len(val_dataset):>10,.0f}")
-    print(f"{'='*60}\n")
-
-    print(f"📊 Obs dim: {num_dim}, Action dim: {action_dim}")
-
-    return train_loader, val_loader, num_dim, action_dim
+    # quick check of unknown-token rate on a few battles
+    unk, tot = 0, 0
+    for i in range(min(20, len(train_ds))):
+        item = train_ds[i]
+        if item is not None:
+            unk += (item["tokens"] == 0).sum().item()
+            tot += item["tokens"].numel()
+    if tot:
+        print(f"Unknown-token rate (20 sampled battles): {unk / tot:.2%}")
+    print(f"{'=' * 60}\n")
+    return train_loader, val_loader, vocab_size, action_dim
 
 
-def save_checkpoint(
-    model: nn.Module,
-    optimizer: torch.optim.Optimizer,
-    epoch: int,
-    metrics: Dict,
-    config: Dict,
-    path: Path,
-):
+def save_checkpoint(model, optimizer, scheduler, epoch, metrics, config, path: Path, best_val_loss):
     path.parent.mkdir(parents=True, exist_ok=True)
     torch.save({
         "epoch": epoch,
         "model_state_dict": model.state_dict(),
         "optimizer_state_dict": optimizer.state_dict(),
+        "scheduler_state_dict": scheduler.state_dict(),
         "metrics": metrics,
         "config": config,
+        "best_val_loss": best_val_loss,
     }, path)
     print(f"💾 Saved checkpoint: {path}")
 
 
+# ============================================================
+# 6. MAIN
+# ============================================================
+
 def main():
-    parser = argparse.ArgumentParser(description="OPAL Opponent Behaviour Model Training")
-    parser.add_argument("--format", type=str, default="gen4ou", help="Battle format (gen4ou, gen9ou)")
-    parser.add_argument("--version", type=str, default="v4", help="Parsed replay version")
-    parser.add_argument("--epochs", type=int, default=15, help="Number of training epochs")
-    parser.add_argument("--batch-size", type=int, default=32, help="Batch size")
-    parser.add_argument("--lr", type=float, default=3e-4, help="Learning rate")
-    parser.add_argument("--d-model", type=int, default=256, help="Transformer d_model")
-    parser.add_argument("--n-layers", type=int, default=4, help="Transformer layers")
-    parser.add_argument("--n-heads", type=int, default=8, help="Attention heads")
-    parser.add_argument("--max-seq-len", type=int, default=256, help="Max sequence length")
-    parser.add_argument("--min-rating", type=int, default=1300, help="Minimum player rating")
-    parser.add_argument("--val-split", type=float, default=0.1, help="Validation split fraction")
-    parser.add_argument("--num-workers", type=int, default=4, help="DataLoader workers")
-    parser.add_argument("--device", type=str, default="auto", help="Device (cuda, cpu, auto)")
-    parser.add_argument("--output-dir", type=str, default="opal_checkpoints/opponent_model", help="Output directory")
-    parser.add_argument("--seed", type=int, default=42, help="Random seed")
-    parser.add_argument("--eval-only", action="store_true", help="Only evaluate, don't train")
-    parser.add_argument("--checkpoint", type=str, default=None, help="Checkpoint to load for eval/resume")
+    p = argparse.ArgumentParser(description="OPAL Opponent Behaviour Model Training")
+    p.add_argument("--format", type=str, default="gen4ou")
+    p.add_argument("--dset-root", type=str, default=None,
+                   help="Folder containing <format>/ parsed replays (default: $METAMON_CACHE_DIR/parsed-replays)")
+    p.add_argument("--tokenizer", type=str, default="DefaultObservationSpace-v1")
+    p.add_argument("--epochs", type=int, default=10)
+    p.add_argument("--batch-size", type=int, default=32)
+    p.add_argument("--lr", type=float, default=3e-4)
+    p.add_argument("--weight-decay", type=float, default=0.05)
+    p.add_argument("--warmup-steps", type=int, default=1000)
+    p.add_argument("--grad-clip", type=float, default=1.0)
+    p.add_argument("--label-smoothing", type=float, default=0.0)
+    p.add_argument("--d-model", type=int, default=256)
+    p.add_argument("--n-layers", type=int, default=4)
+    p.add_argument("--n-heads", type=int, default=8)
+    p.add_argument("--tok-dim", type=int, default=32, help="Per-token embedding size in the turn encoder")
+    p.add_argument("--dropout", type=float, default=0.1)
+    p.add_argument("--max-seq-len", type=int, default=256)
+    p.add_argument("--min-rating", type=int, default=None,
+                   help="Minimum rating (default: none; unrated games count as 1000)")
+    p.add_argument("--max-battles", type=int, default=None,
+                   help="Use a random subset of this many files (for quick experiments)")
+    p.add_argument("--val-split", type=float, default=0.05)
+    p.add_argument("--num-workers", type=int, default=8)
+    p.add_argument("--no-amp", dest="amp", action="store_false", help="Disable bf16 autocast")
+    p.add_argument("--device", type=str, default="auto")
+    p.add_argument("--output-dir", type=str, default="opal_checkpoints/opponent_model_v2")
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--eval-only", action="store_true")
+    p.add_argument("--checkpoint", type=str, default=None, help="Checkpoint to evaluate or resume from")
+    args = p.parse_args()
 
-    args = parser.parse_args()
-
-    # Device
-    if args.device == "auto":
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    else:
-        device = torch.device(args.device)
+    device = torch.device("cuda" if (args.device == "auto" and torch.cuda.is_available()) else
+                          (args.device if args.device != "auto" else "cpu"))
     print(f"🖥️  Device: {device}")
-
-    # Seed
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
 
-    # Data
-    train_loader, val_loader, num_dim, action_dim = build_dataloaders(
-        format_name=args.format,
-        version=args.version,
-        max_seq_len=args.max_seq_len,
-        min_rating=args.min_rating,
-        batch_size=args.batch_size,
-        num_workers=args.num_workers,
-        val_split=args.val_split,
-        seed=args.seed,
-    )
+    train_loader, val_loader, vocab_size, action_dim = build_dataloaders(args)
 
-    # Model
     model = OpponentTransformer(
-        num_dim=num_dim,
-        action_dim=action_dim,
-        d_model=args.d_model,
-        n_heads=args.n_heads,
-        n_layers=args.n_layers,
-        d_ff=args.d_model * 4,
-        dropout=0.1,
-        max_seq_len=args.max_seq_len,
+        vocab_size=vocab_size, action_dim=action_dim, d_model=args.d_model,
+        n_heads=args.n_heads, n_layers=args.n_layers, d_ff=args.d_model * 4,
+        dropout=args.dropout, max_seq_len=args.max_seq_len, tok_dim=args.tok_dim,
     ).to(device)
-
     print(f"🧠 Model: {sum(p.numel() for p in model.parameters()):,} parameters")
 
-    # Optimizer & Scheduler
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
-    total_steps = len(train_loader) * args.epochs
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_steps)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    total_steps = max(len(train_loader) * args.epochs, 1)
+    warmup = min(args.warmup_steps, total_steps // 10 + 1)
 
-    # Load checkpoint if provided
-    start_epoch = 0
+    def lr_lambda(step):
+        if step < warmup:
+            return (step + 1) / warmup
+        progress = (step - warmup) / max(total_steps - warmup, 1)
+        return 0.5 * (1 + math.cos(math.pi * min(progress, 1.0)))
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+
+    start_epoch, best_val_loss = 0, float("inf")
     if args.checkpoint:
-        ckpt = torch.load(args.checkpoint, map_location=device)
+        ckpt = torch.load(args.checkpoint, map_location=device, weights_only=False)
         model.load_state_dict(ckpt["model_state_dict"])
-        optimizer.load_state_dict(ckpt["optimizer_state_dict"])
-        start_epoch = ckpt["epoch"] + 1
+        if not args.eval_only:
+            optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+            if "scheduler_state_dict" in ckpt:
+                scheduler.load_state_dict(ckpt["scheduler_state_dict"])
+            start_epoch = ckpt["epoch"] + 1
+            best_val_loss = ckpt.get("best_val_loss", float("inf"))
         print(f"📂 Loaded checkpoint from epoch {ckpt['epoch']}")
 
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-
-    # Save config
-    config = vars(args)
-    config.update({"num_dim": num_dim, "action_dim": action_dim})
-    with open(output_dir / "config.json", "w") as f:
-        json.dump(config, f, indent=2)
+    config = vars(args).copy()
+    config.update({"vocab_size": vocab_size, "action_dim": action_dim,
+                   "num_text_tokens": NUM_TEXT_TOKENS, "num_numbers": NUM_NUMBERS})
+    if not args.eval_only:
+        with open(output_dir / "config.json", "w") as f:
+            json.dump(config, f, indent=2)
 
     if args.eval_only:
-        print("🔍 Evaluation only...")
-        val_metrics = evaluate(model, val_loader, device)
-        print(f"📊 Val Loss: {val_metrics['loss']:.4f} | Acc: {val_metrics['accuracy']:.4f} | Tokens: {val_metrics['tokens']}")
+        m = evaluate(model, val_loader, device, args)
+        print(f"📊 Val: {format_metrics(m)}")
+        print(f"   Per-action F1 (0-3 moves, 4-8 switches): {m['per_action_f1']}")
         return
 
-    # Training loop
-    print(f"🚀 Starting training for {args.epochs} epochs...")
-    best_val_loss = float("inf")
-
+    patience_left, patience = 3, 3
     for epoch in range(start_epoch, args.epochs):
-        print(f"\n{'='*50}")
-        print(f"Epoch {epoch+1}/{args.epochs}")
-        print(f"{'='*50}")
+        print(f"\n{'=' * 50}\nEpoch {epoch + 1}/{args.epochs}\n{'=' * 50}")
+        tr = train_one_epoch(model, train_loader, optimizer, device, scheduler, args)
+        va = evaluate(model, val_loader, device, args)
+        print(f"📈 Train: {format_metrics(tr)}")
+        print(f"📉 Val:   {format_metrics(va)}")
+        print(f"   Val per-action F1 (0-3 moves, 4-8 switches): {va['per_action_f1']}")
 
-        train_metrics = train_one_epoch(model, train_loader, optimizer, device, scheduler)
-        val_metrics = evaluate(model, val_loader, device)
+        metrics = {"train": tr, "val": va}
+        if va["loss"] < best_val_loss - 1e-4:
+            best_val_loss = va["loss"]
+            patience_left = patience
+            save_checkpoint(model, optimizer, scheduler, epoch, metrics, config,
+                            output_dir / "best_model.pt", best_val_loss)
+            print(f"🏆 New best val loss: {best_val_loss:.4f}")
+        else:
+            patience_left -= 1
+        save_checkpoint(model, optimizer, scheduler, epoch, metrics, config,
+                        output_dir / "latest_model.pt", best_val_loss)
+        with open(output_dir / "history.jsonl", "a") as f:
+            f.write(json.dumps({"epoch": epoch, **metrics}) + "\n")
+        if patience_left <= 0:
+            print("⏹️  Early stopping: val loss stopped improving.")
+            break
 
-        print(f"📈 Train: Loss={train_metrics['loss']:.4f} Acc={train_metrics['accuracy']:.4f}")
-        print(f"📉 Val:   Loss={val_metrics['loss']:.4f} Acc={val_metrics['accuracy']:.4f}")
-
-        # Save best
-        if val_metrics["loss"] < best_val_loss:
-            best_val_loss = val_metrics["loss"]
-            save_checkpoint(
-                model, optimizer, epoch,
-                {"train": train_metrics, "val": val_metrics},
-                config,
-                output_dir / "best_model.pt"
-            )
-            print(f"🏆 New best validation loss: {best_val_loss:.4f}")
-
-        # Save latest
-        save_checkpoint(
-            model, optimizer, epoch,
-            {"train": train_metrics, "val": val_metrics},
-            config,
-            output_dir / "latest_model.pt"
-        )
-
-    # === FINAL TRAINING SUMMARY ===
-    total_train_batches = len(train_loader) * (epoch + 1 - start_epoch)
-    # Recompute estimates for final summary
-    sample_size = min(100, len(train_loader.dataset))
-    total_train_steps = 0
-    total_valid_steps = 0
-    for i in range(sample_size):
-        item = train_loader.dataset[i]
-        seq_len = item["seq_len"]
-        valid_steps = item["valid_mask"].sum().item()
-        total_train_steps += seq_len
-        total_valid_steps += valid_steps
-    avg_seq_len = total_train_steps / sample_size if sample_size > 0 else 0
-    avg_valid_steps = total_valid_steps / sample_size if sample_size > 0 else 0
-    est_train_valid = avg_valid_steps * len(train_loader.dataset)
-    total_valid_tokens_processed = est_train_valid * (epoch + 1 - start_epoch)
-    
-    print(f"\n{'='*60}")
-    print(f"🏁 TRAINING COMPLETE!")
-    print(f"{'='*60}")
-    print(f"Epochs run:              {epoch + 1 - start_epoch}")
-    print(f"Batches processed:       {total_train_batches:,}")
-    print(f"Est. valid timesteps seen: {total_valid_tokens_processed:,.0f}")
-    print(f"Best val loss:           {best_val_loss:.4f}")
-    print(f"📁 Checkpoints saved to: {output_dir}")
-    print(f"{'='*60}")
+    print(f"\n🏁 Training complete. Best val loss {best_val_loss:.4f}. Checkpoints in {output_dir}")
 
 
 if __name__ == "__main__":
