@@ -97,7 +97,7 @@ class OpponentModelDataset(Dataset):
     """
     def __init__(self, metamon_dataset: ParsedReplayDataset):
         self.metamon_dataset = metamon_dataset
-        self.action_dim = metamon_dataset.action_space.gym_space.n
+        self.action_dim = int(metamon_dataset.action_space.gym_space.n)
 
     def __len__(self) -> int:
         return len(self.metamon_dataset)
@@ -400,7 +400,7 @@ def build_dataloaders(args) -> Tuple[DataLoader, DataLoader, int, int]:
     train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, **common)
     val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False, **common)
 
-    action_dim = base.action_space.gym_space.n
+    action_dim = int(base.action_space.gym_space.n)
     vocab_size = len(tokenizer)
 
     print(f"\n{'=' * 60}")
@@ -521,7 +521,7 @@ def main():
                    "num_text_tokens": NUM_TEXT_TOKENS, "num_numbers": NUM_NUMBERS})
     if not args.eval_only:
         with open(output_dir / "config.json", "w") as f:
-            json.dump(config, f, indent=2)
+            json.dump(config, f, indent=2, default=str)
 
     if args.eval_only:
         m = evaluate(model, val_loader, device, args)
@@ -550,7 +550,7 @@ def main():
         save_checkpoint(model, optimizer, scheduler, epoch, metrics, config,
                         output_dir / "latest_model.pt", best_val_loss)
         with open(output_dir / "history.jsonl", "a") as f:
-            f.write(json.dumps({"epoch": epoch, **metrics}) + "\n")
+            f.write(json.dumps({"epoch": epoch, **metrics}, default=str) + "\n")
         if patience_left <= 0:
             print("⏹️  Early stopping: val loss stopped improving.")
             break
