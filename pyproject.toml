@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "opal"
+version = "0.1.0"
+description = "OPAL: opponent-aware Pokemon battle AI built on metamon"
+requires-python = ">=3.10"
+# Runtime deps are listed in requirements.txt; metamon comes from external/jg-metamon.
+
+[tool.setuptools.packages.find]
+where = ["src"]

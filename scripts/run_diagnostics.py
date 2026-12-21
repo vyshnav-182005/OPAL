@@ -13,14 +13,14 @@ from collections import defaultdict
 # Allow any poke-env version
 os.environ["METAMON_ALLOW_ANY_POKE_ENV"] = "True"
 
-# Add the project paths (WSL paths)
-sys.path.insert(0, "/mnt/c/Users/vyshn/Projects/OPAL")
-sys.path.insert(0, "/mnt/c/Users/vyshn/Projects/OPAL/jg-metamon")
-
-# Set METAMON_CACHE_DIR (WSL path)
-os.environ["METAMON_CACHE_DIR"] = "/mnt/c/Users/vyshn/Projects/OPAL/metamon_cache"
+# Paths come from the environment, not hardcoded locations:
+#   export METAMON_CACHE_DIR=/mnt/c/Users/vyshn/Projects/Datasets/metamon_cache
+if not os.environ.get("METAMON_CACHE_DIR"):
+    sys.exit("Set METAMON_CACHE_DIR to your metamon cache folder first.")
 
 import metamon
+import metamon.data.download as _metamon_download
+import metamon.data.parsed_replay_dset as _metamon_dset
 from metamon.data.parsed_replay_dset import ParsedReplayDataset
 from metamon.interface import (
     DefaultShapedReward,
@@ -53,7 +53,7 @@ def inspect_parsed_replay_dataset_source():
     print("=" * 80)
     
     # Read the source file
-    source_path = "/mnt/c/Users/vyshn/Projects/OPAL/jg-metamon/metamon/data/parsed_replay_dset.py"
+    source_path = _metamon_dset.__file__
     with open(source_path, "r") as f:
         source = f.read()
     
@@ -69,7 +69,7 @@ def inspect_parsed_replay_dataset_source():
     
     print("\n2. VERSION SELECTION (download_parsed_replays):")
     print("-" * 40)
-    download_path = "/mnt/c/Users/vyshn/Projects/OPAL/jg-metamon/metamon/data/download.py"
+    download_path = _metamon_download.__file__
     with open(download_path, "r") as f:
         download_source = f.read()
     start = download_source.find("def download_parsed_replays")
@@ -152,7 +152,7 @@ def main():
     print("=" * 80)
     
     cache_parsed_replays = os.path.join(os.environ["METAMON_CACHE_DIR"], "parsed-replays")
-    project_parsed_replays = "/mnt/c/Users/vyshn/Projects/OPAL/parsed-replays"
+    project_parsed_replays = os.environ.get("OPAL_PARSED_REPLAYS", "parsed-replays")
     
     print(f"\nCache directory: {cache_parsed_replays}")
     if os.path.exists(cache_parsed_replays):
@@ -226,7 +226,7 @@ def main():
         )
     
     # Test with project directory (23k files)
-    project_parsed_replays_dir = "/mnt/c/Users/vyshn/Projects/OPAL/parsed-replays"
+    project_parsed_replays_dir = os.environ.get("OPAL_PARSED_REPLAYS", "parsed-replays")
     print("\n--- Using PROJECT/parsed-replays directory (23k files) ---")
     for min_rating in [0, 1000, 1300, 1500]:
         test_dataset_loading(

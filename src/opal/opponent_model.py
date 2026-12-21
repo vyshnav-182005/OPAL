@@ -12,9 +12,9 @@ Each token is embedded together with a learned "slot" embedding (its position
 inside the turn), so the model knows *which* move / bench slot a token belongs to.
 Turn vectors are then fed to a causal transformer over the battle history.
 
-Run (inside WSL, from the OPAL folder):
+Run (inside WSL, from the OPAL folder, after `pip install -e external/jg-metamon -e .`):
     export METAMON_CACHE_DIR=/mnt/c/Users/vyshn/Projects/Datasets/metamon_cache
-    .venv/bin/python opal_opponent_model.py --output-dir opal_checkpoints/opponent_model_v2
+    python -m opal.opponent_model --output-dir opal_checkpoints/opponent_model_v2
 """
 
 import os
@@ -36,11 +36,6 @@ from torch.utils.data import DataLoader, Dataset
 import numpy as np
 from tqdm import tqdm
 
-# Add jg-metamon to path
-METAMON_PATH = Path(__file__).parent / "jg-metamon"
-if METAMON_PATH.exists():
-    sys.path.insert(0, str(METAMON_PATH))
-
 try:
     from metamon.data import ParsedReplayDataset
     from metamon.interface import (
@@ -50,7 +45,7 @@ try:
     from metamon.tokenizer import get_tokenizer
 except ImportError as e:
     print(f"❌ Failed to import metamon: {e}")
-    print("Install it first: cd jg-metamon && pip install -e .")
+    print("Install it first: pip install -e external/jg-metamon")
     sys.exit(1)
 
 

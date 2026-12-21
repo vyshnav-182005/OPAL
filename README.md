@@ -1,0 +1,63 @@
+# OPAL
+
+Opponent-aware Pokemon battle AI built on top of [metamon](https://github.com/jakegrigsby/metamon).
+
+## Layout
+
+```
+OPAL/
+  src/opal/             Python package (opponent model, data preprocessing)
+  scripts/              One-off tools: diagnostics, replay inspection, dataloader example
+  notebooks/            Exploration notebooks (outputs stripped on commit)
+  docs/                 Design notes and write-ups
+  external/jg-metamon   Git submodule: our fork of jg-metamon (branch `opal`)
+  requirements.txt      Python dependencies
+```
+
+Not in git (see `.gitignore`):
+
+- `.venv/`: Python environment
+- `opal_checkpoints/`: training outputs and `.pt` weights
+- the metamon dataset cache, which lives outside the repo (`METAMON_CACHE_DIR`)
+
+## Setup (WSL Ubuntu)
+
+```bash
+git clone --recursive https://github.com/vyshnav-182005/OPAL.git
+cd OPAL
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+pip install -e external/jg-metamon -e .
+export METAMON_CACHE_DIR=/mnt/c/Users/vyshn/Projects/Datasets/metamon_cache
+```
+
+Already cloned without `--recursive`? Run `git submodule update --init`.
+
+## Usage
+
+```bash
+python -m opal.data_preprocessing --test-only
+python -m opal.opponent_model --epochs 10 --output-dir opal_checkpoints/opponent_model_v2
+python scripts/run_diagnostics.py
+```
+
+## Working on jg-metamon
+
+`external/jg-metamon` is our fork (`vyshnav-182005/jg-metamon`, branch `opal`). Nothing is pushed to the original
+`jakegrigsby/jg-metamon`. To change metamon:
+
+```bash
+cd external/jg-metamon
+# edit, then
+git commit -am "..." && git push      # pushes to the fork
+cd ../.. && git add external/jg-metamon && git commit -m "Bump jg-metamon"
+```
+
+To pull upstream fixes: `git remote add upstream https://github.com/jakegrigsby/jg-metamon.git`,
+then `git fetch upstream && git merge upstream/main` inside the submodule.
+
+## Git hygiene
+
+- Check `git status` before every commit; never commit data, checkpoints or the venv.
+- Install the hooks once: `pip install pre-commit && pre-commit install`. They block files over 1 MB and strip notebook outputs.
+- Share trained weights through GitHub Releases or the Hugging Face Hub, not through git.

@@ -1,0 +1,4 @@
+[submodule "external/jg-metamon"]
+	path = external/jg-metamon
+	url = https://github.com/vyshnav-182005/jg-metamon.git
+	branch = opal

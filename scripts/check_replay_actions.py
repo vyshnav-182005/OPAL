@@ -1,7 +1,19 @@
 import lz4.frame
 import json
 
-filepath = r"C:\Users\vyshn\Projects\OPAL\metamon_cache\parsed-replays\gen4ou\178112-gen4ou-2376180226_1389_quilava79955_vs_iciclespear80607_05-31-2025_WIN.json.lz4"
+import os
+import sys
+
+# Usage: python scripts/<this file> [path/to/replay.json.lz4]
+# Without an argument, opens the first gen4ou replay in $METAMON_CACHE_DIR.
+if len(sys.argv) > 1:
+    filepath = sys.argv[1]
+else:
+    from pathlib import Path
+    cache = os.environ.get("METAMON_CACHE_DIR")
+    if not cache:
+        sys.exit("Pass a replay path or set METAMON_CACHE_DIR.")
+    filepath = str(next((Path(cache) / "parsed-replays" / "gen4ou").glob("*.json.lz4")))
 
 with lz4.frame.open(filepath, "rt") as f:
     data = json.load(f)

@@ -1,12 +1,16 @@
-# OPAL Requirements - Install in order
+# OPAL requirements (install inside WSL)
 
 # Core dependencies
 torch>=2.0.0
 numpy>=1.24.0
 pyarrow>=14.0.0
+tqdm>=4.60.0
+lz4>=4.0.0
 
-# Metamon (install from local jg-metamon folder)
-# pip install -e ./jg-metamon
+# Metamon: our fork, checked out as a git submodule
+# pip install -e external/jg-metamon
+# OPAL itself (makes `import opal` work)
+# pip install -e .
 
 # HuggingFace Hub (for dataset downloads)
 huggingface_hub>=0.20.0

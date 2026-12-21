@@ -5,11 +5,11 @@ This script downloads and prepares Pokémon Showdown battle data for OPAL traini
 It uses Metamon's pre-parsed RL-ready trajectories (recommended approach).
 
 Run from the OPAL project directory:
-    python opal_data_preprocessing.py
+    python -m opal.data_preprocessing
 
 Requirements:
     - METAMON_CACHE_DIR environment variable set
-    - metamon package installed (pip install -e /path/to/jg-metamon)
+    - metamon package installed (pip install -e external/jg-metamon)
     - ~50-100 GB free disk space for Gen 1-4 OU data (Gen 4 is largest)
 """
 
@@ -19,10 +19,7 @@ import argparse
 import traceback
 from pathlib import Path
 
-# Add jg-metamon to path if not installed as package
-METAMON_PATH = Path(__file__).parent / "jg-metamon"
-if METAMON_PATH.exists():
-    sys.path.insert(0, str(METAMON_PATH))
+os.environ.setdefault("METAMON_ALLOW_ANY_POKE_ENV", "True")
 
 try:
     from metamon.data.download import (
@@ -41,7 +38,7 @@ try:
     from metamon.env import get_metamon_teams
 except ImportError as e:
     print(f"❌ Failed to import metamon: {e}")
-    print("Install it first: cd jg-metamon && pip install -e .")
+    print("Install it first: pip install -e external/jg-metamon")
     sys.exit(1)
 
 
@@ -177,7 +174,7 @@ def create_dataloader_example():
     """Create example DataLoader code for OPAL training."""
     dataloader_code = '''
 # Example DataLoader for OPAL Training (Gen 4 OU)
-# Save this as opal_dataloader.py and import in your training script
+# Reference example: how to batch metamon ParsedReplayDataset for OPAL
 
 import torch
 import numpy as np
@@ -268,7 +265,7 @@ for batch in loader:
     break
 '''
 
-    output_path = Path(__file__).parent / "opal_dataloader_example.py"
+    output_path = Path(__file__).resolve().parents[2] / "scripts" / "dataloader_example.py"
     with open(output_path, "w") as f:
         f.write(dataloader_code)
 
@@ -282,10 +279,10 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  python opal_data_preprocessing.py                    # Download & test all
-  python opal_data_preprocessing.py --download-only    # Only download data
-  python opal_data_preprocessing.py --test-only        # Only test loading
-  python opal_data_preprocessing.py --force            # Force re-download
+  python -m opal.data_preprocessing                    # Download & test all
+  python -m opal.data_preprocessing --download-only    # Only download data
+  python -m opal.data_preprocessing --test-only        # Only test loading
+  python -m opal.data_preprocessing --force            # Force re-download
         """
     )
     parser.add_argument(

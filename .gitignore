@@ -1,9 +1,22 @@
-# External repository
-jg-metamon/
+# Old local copy of jg-metamon (replaced by the external/jg-metamon submodule)
+/jg-metamon/
 
-# Python environment
+# Python environment and caches
 .venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.ipynb_checkpoints/
 
-# Dataset and cache
+# Dataset and cache (lives outside the repo, see METAMON_CACHE_DIR)
 metamon_cache/
 parsed-replays/
+
+# Training outputs and model weights
+opal_checkpoints/
+checkpoints/
+*.pt
+*.pth
+*.ckpt
+wandb/
+runs/

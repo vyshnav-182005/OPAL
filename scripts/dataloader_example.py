@@ -1,6 +1,6 @@
 
 # Example DataLoader for OPAL Training (Gen 4 OU)
-# Save this as opal_dataloader.py and import in your training script
+# Reference example: how to batch metamon ParsedReplayDataset for OPAL
 
 import torch
 import numpy as np
