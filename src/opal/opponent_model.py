@@ -13,9 +13,10 @@ Because the opponent's full moveset and bench are hidden from you, the target is
 from public information:
 
     moves    : moves the opponent's active Pokemon has revealed, then the most-used moves for
-               that species from the previous month's Smogon usage stats (up to 8)
-    switches : opponent Pokemon you have already seen (not fainted), then likely teammates from
-               usage stats (up to 6)
+               that species from the previous month's Smogon usage stats (up to 10)
+    switches : opponent Pokemon you have already seen (not fainted), then unseen Pokemon ranked by
+               how common they are in that month's usage stats plus their teammate score with the
+               Pokemon you have seen (up to 16)
 
 The battle-reading part (turn encoder + causal transformer) starts from the player model
 checkpoint; a new candidate-scoring head replaces its 13-slot action head.
@@ -25,9 +26,9 @@ Two steps (inside WSL, from the OPAL folder, with METAMON_CACHE_DIR set):
     python -m opal.opponent_model prepare                     # once: builds the paired cache
     python -m opal.opponent_model train \\
         --init-checkpoint opal_checkpoints/opponent_model_v2/best_model.pt \\
-        --output-dir opal_checkpoints/opponent_model_paired_v1
+        --output-dir opal_checkpoints/opponent_model_paired_v2
     python -m opal.opponent_model train --eval-only \\
-        --checkpoint opal_checkpoints/opponent_model_paired_v1/best_model.pt
+        --checkpoint opal_checkpoints/opponent_model_paired_v2/best_model.pt
 """
 
 import os
@@ -71,11 +72,14 @@ from opal.player_model import (
 )
 
 FORMAT = "gen4ou"
-N_MOVE_CANDS = 8
-N_SWITCH_CANDS = 6
+N_MOVE_CANDS = 10
+N_SWITCH_CANDS = 16
 N_CANDS = N_MOVE_CANDS + N_SWITCH_CANDS
-N_CAND_FEATS = 3          # [revealed, usage score, hp]
-CACHE_VERSION = 1
+N_CAND_FEATS = 4          # [revealed, usage (move: P(move | species), switch: P(species on a team)), teammate score, hp]
+CACHE_VERSION = 2
+# v1 -> v2: switch coverage was only ~67% because unseen Pokemon were ranked by Smogon "teammates"
+# values alone (which metamon reads as |deviation from average|, not P(teammate)), and only 6 slots.
+# Ranking by usage share + teammate score with 16 slots raises it to ~82% (moves 90% -> 95% with 10).
 
 # target codes stored per turn
 T_NOT_TARGET = -2          # viewer forced switch / opponent action missing: not scored
@@ -113,7 +117,7 @@ def is_val_battle(battle_id: str, val_split: float, seed: int) -> bool:
 
 def _usage_month(path_and_month):
     """Worker: load one month of gen4ou stats and keep only what the candidates need."""
-    _, month = path_and_month
+    root, month = path_and_month
     from metamon.backend.team_prediction.usage_stats import get_usage_stats
     import logging
     logging.disable(logging.WARNING)
@@ -130,9 +134,14 @@ def _usage_month(path_and_month):
         moves = sorted(((move_name(k), float(v)) for k, v in entry.get("moves", {}).items()
                         if k not in ("Other", "Nothing", "")), key=lambda x: -x[1])[:16]
         mates = sorted(((pokemon_name(k), float(v)) for k, v in entry.get("teammates", {}).items()
-                        if k not in ("Other", "Nothing", "")), key=lambda x: -x[1])[:20]
+                        if k not in ("Other", "Nothing", "")), key=lambda x: -x[1])[:40]
         out[pokemon_name(species)] = {"moves": moves, "teammates": mates}
-    return month, out
+    # share of teams that use each species this month (6 Pokemon per team)
+    with open(os.path.join(root, f"{month}.json")) as f:
+        raw = json.load(f)
+    total = sum(e.get("count", 0) for e in raw.values()) or 1
+    share = {pokemon_name(k): min(6.0 * e.get("count", 0) / total, 1.0) for k, e in raw.items()}
+    return month, {"species": out, "usage_share": share}
 
 
 def build_usage_table(workers: int) -> Dict[str, Dict]:
@@ -245,36 +254,40 @@ def _build_side(viewer_path: str, actor_path: str, stats: Dict[str, Dict]) -> Op
 
         # ---- candidates from the viewer's information only ----
         names, kinds, feats = [], [], []
-        mstats = stats.get(opp.name, {})
+        species_stats, share = stats["species"], stats["usage_share"]
+        mstats = species_stats.get(opp.name, {})
         usage_moves = dict(mstats.get("moves", []))
         for m in opp.moves:                                   # revealed moves first
             if m.name not in names and len(names) < N_MOVE_CANDS:
-                names.append(m.name); kinds.append(1); feats.append((1.0, usage_moves.get(m.name, 0.0), 0.0))
+                names.append(m.name); kinds.append(1); feats.append((1.0, usage_moves.get(m.name, 0.0), 0.0, 0.0))
         for m, p in mstats.get("moves", []):                   # then most-used moves
             if len(names) >= N_MOVE_CANDS:
                 break
             if m not in names:
-                names.append(m); kinds.append(1); feats.append((0.0, p, 0.0))
+                names.append(m); kinds.append(1); feats.append((0.0, p, 0.0, 0.0))
         n_moves = len(names)
 
         sw_names, sw_feats = [], []
         if vs.opponents_remaining > 1:                         # public: they still have a bench
-            for mon in seen_order:                             # seen, not active, not fainted
-                if mon != opp.name and seen_hp.get(mon, 0) > 0 and len(sw_names) < N_SWITCH_CANDS:
-                    sw_names.append(mon); sw_feats.append((1.0, 1.0, seen_hp[mon]))
             mate_score = defaultdict(float)
             for mon in seen_order:
-                for mate, p in stats.get(mon, {}).get("teammates", []):
+                for mate, p in species_stats.get(mon, {}).get("teammates", []):
                     mate_score[mate] += p
-            for mate, p in sorted(mate_score.items(), key=lambda x: -x[1]):
+            for mon in seen_order:                             # seen, not active, not fainted
+                if mon != opp.name and seen_hp.get(mon, 0) > 0 and len(sw_names) < N_SWITCH_CANDS:
+                    sw_names.append(mon)
+                    sw_feats.append((1.0, share.get(mon, 0.0), min(mate_score.get(mon, 0.0), 1.0), seen_hp[mon]))
+            unseen = {x for x in set(share) | set(mate_score) if x not in seen_hp}
+            ranked = sorted(unseen, key=lambda x: -(share.get(x, 0.0) + mate_score.get(x, 0.0)))
+            for mon in ranked:
                 if len(sw_names) >= N_SWITCH_CANDS:
                     break
-                if mate not in seen_hp and mate not in sw_names:
-                    sw_names.append(mate); sw_feats.append((0.0, min(p, 1.0), 1.0))
+                sw_names.append(mon)
+                sw_feats.append((0.0, share.get(mon, 0.0), min(mate_score.get(mon, 0.0), 1.0), 1.0))
 
+        zero = (0.0,) * N_CAND_FEATS
         cand_names = names + [None] * (N_MOVE_CANDS - n_moves) + sw_names + [None] * (N_SWITCH_CANDS - len(sw_names))
-        cand_feats = feats + [(0.0, 0.0, 0.0)] * (N_MOVE_CANDS - n_moves) + sw_feats + \
-            [(0.0, 0.0, 0.0)] * (N_SWITCH_CANDS - len(sw_names))
+        cand_feats = feats + [zero] * (N_MOVE_CANDS - n_moves) + sw_feats + [zero] * (N_SWITCH_CANDS - len(sw_names))
         for i, nm in enumerate(cand_names):
             if nm is not None:
                 out["cand_tok"][t, i] = _tok(nm)
@@ -298,7 +311,7 @@ def _build_battle(job):
         return battle_id, [], "unpaired"
     try:
         month = usage_month_for(_battle_date(files[0]), _W["months"])
-        stats = _W["usage"][month]
+        stats = _W["usage"][month]   # {"species": {...}, "usage_share": {...}}
         results = []
         for viewer, actor in ((files[0], files[1]), (files[1], files[0])):
             ex = _build_side(viewer, actor, stats)
@@ -491,6 +504,13 @@ def build_model(args, device) -> Tuple[OpponentCandidateModel, Dict]:
     if args.checkpoint:                       # a saved opponent model
         model.load_state_dict(ckpt["model_state_dict"])
         print(f"📂 Loaded opponent model from {src} (epoch {ckpt.get('epoch')})")
+    elif "backbone" in cfg:                   # start from an earlier opponent model (e.g. v1)
+        own = model.state_dict()
+        sd = {k: v for k, v in ckpt["model_state_dict"].items() if k in own and own[k].shape == v.shape}
+        skipped = sorted(k for k in ckpt["model_state_dict"] if k not in sd)
+        model.load_state_dict(sd, strict=False)
+        print(f"📂 Initialised from opponent model {src} (epoch {ckpt.get('epoch')}); "
+              f"re-initialised (shape changed): {skipped}")
     else:                                     # start from the player model
         sd = {k: v for k, v in ckpt["model_state_dict"].items() if not k.startswith("action_head.")}
         missing, unexpected = backbone.load_state_dict(sd, strict=False)
@@ -523,6 +543,13 @@ class Tracker:
             self.c[f"{name}_hit"] += int((hit & m).sum())
         self.c["covered"] += int(covered.sum())
         self.c["top3"] += int(top3.sum())
+        sw = scored & (kind == 2)
+        sw_cov = sw & (target >= 0)
+        self.c["sw_pred_switch"] += int((sw & (pred >= N_MOVE_CANDS)).sum())
+        self.c["mv_pred_switch"] += int((scored & (kind == 1) & (pred >= N_MOVE_CANDS)).sum())
+        self.c["sw_covered"] += int(sw_cov.sum())
+        best_sw = logits[..., N_MOVE_CANDS:].argmax(-1) + N_MOVE_CANDS
+        self.c["sw_pick_hit"] += int((sw_cov & (best_sw == target)).sum())
         self.c["base_hit"] += int((scored & (kind == 1) & (baseline == target)).sum())
 
     def summary(self):
@@ -536,6 +563,11 @@ class Tracker:
             "coverage": c["covered"] / n,
             "accuracy_when_covered": c["all_hit"] / max(c["covered"], 1),
             "baseline_most_used_move": c["base_hit"] / n,
+            # switch breakdown: did it see the switch coming / was the right Pokemon an option / did it pick it
+            "switch_detected": c["sw_pred_switch"] / max(c["switch_n"], 1),
+            "false_switch_on_move_turns": c["mv_pred_switch"] / max(c["move_n"], 1),
+            "switch_coverage": c["sw_covered"] / max(c["switch_n"], 1),
+            "switch_pick_when_covered": c["sw_pick_hit"] / max(c["sw_covered"], 1),
             "turns": c["all_n"],
         }
 
@@ -543,7 +575,9 @@ class Tracker:
 def fmt(m):
     return (f"Loss={m['loss']:.4f} Acc={m['accuracy']:.4f} Top3={m['top3_accuracy']:.4f} "
             f"MoveAcc={m['move_accuracy']:.4f} SwitchAcc={m['switch_accuracy']:.4f} "
-            f"Coverage={m['coverage']:.4f} | baseline={m['baseline_most_used_move']:.4f}")
+            f"Coverage={m['coverage']:.4f} | baseline={m['baseline_most_used_move']:.4f}\n"
+            f"         switches: detected={m['switch_detected']:.3f} coverage={m['switch_coverage']:.3f} "
+            f"pick-when-covered={m['switch_pick_when_covered']:.3f} false-switch-on-moves={m['false_switch_on_move_turns']:.3f}")
 
 
 def run_epoch(model, loader, device, args, optimizer=None, scheduler=None):
@@ -666,7 +700,7 @@ def main():
 
     pp = sub.add_parser("prepare", help="Pair both players' files and build the training cache (run once)")
     pp.add_argument("--cache-dir", type=str, default=None,
-                    help="Default: $METAMON_CACHE_DIR/opal/opponent_pairs_v1")
+                    help=f"Default: $METAMON_CACHE_DIR/opal/opponent_pairs_v{CACHE_VERSION}")
     pp.add_argument("--workers", type=int, default=8)
     pp.add_argument("--max-battles", type=int, default=None, help="Only pair a random subset (quick test)")
     pp.add_argument("--tokenizer", type=str, default="DefaultObservationSpace-v1")
@@ -676,9 +710,10 @@ def main():
 
     pt = sub.add_parser("train", help="Train / evaluate the opponent model from the cache")
     pt.add_argument("--cache-dir", type=str, default=None)
-    pt.add_argument("--init-checkpoint", type=str, default=None, help="Player model checkpoint to start from")
+    pt.add_argument("--init-checkpoint", type=str, default=None,
+                    help="Player model or earlier opponent model checkpoint to start from")
     pt.add_argument("--checkpoint", type=str, default=None, help="Opponent model checkpoint (for --eval-only)")
-    pt.add_argument("--output-dir", type=str, default="opal_checkpoints/opponent_model_paired_v1")
+    pt.add_argument("--output-dir", type=str, default="opal_checkpoints/opponent_model_paired_v2")
     pt.add_argument("--epochs", type=int, default=6)
     pt.add_argument("--freeze-epochs", type=int, default=1, help="Epochs where only the new head trains")
     pt.add_argument("--batch-size", type=int, default=32)
