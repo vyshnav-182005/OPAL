@@ -6,7 +6,7 @@ Opponent-aware Pokemon battle AI built on top of [metamon](https://github.com/ja
 
 ```
 OPAL/
-  src/opal/             Python package (opponent model, data preprocessing)
+  src/opal/             Python package (player model, two-player opponent model, data preprocessing)
   scripts/              One-off tools: diagnostics, replay inspection, dataloader example
   notebooks/            Exploration notebooks (outputs stripped on commit)
   docs/                 Design notes and write-ups
@@ -37,7 +37,9 @@ Already cloned without `--recursive`? Run `git submodule update --init`.
 
 ```bash
 python -m opal.data_preprocessing --test-only
-python -m opal.opponent_model --epochs 10 --output-dir opal_checkpoints/opponent_model_v2
+python -m opal.player_model --epochs 10 --output-dir opal_checkpoints/opponent_model_v2
+python -m opal.opponent_model prepare
+python -m opal.opponent_model train --init-checkpoint opal_checkpoints/opponent_model_v2/best_model.pt
 python scripts/run_diagnostics.py
 ```
 
