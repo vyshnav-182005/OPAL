@@ -40,9 +40,21 @@ Already cloned without `--recursive`? Run `git submodule update --init`.
 python -m opal.data_preprocessing --test-only
 python -m opal.player_model --epochs 10 --output-dir opal_checkpoints/opponent_model_v2
 python -m opal.opponent_model prepare
-python -m opal.opponent_model train --init-checkpoint opal_checkpoints/opponent_model_v2/best_model.pt
+python -m opal.opponent_model train --init-checkpoint opal_checkpoints/opponent_model_paired_v2/best_model.pt
 python scripts/run_diagnostics.py
 ```
+
+### Opponent model versions
+
+| Version | Options | Scoring |
+| --- | --- | --- |
+| v1 | 8 moves + 6 switches | each option alone |
+| v2 | 10 moves + 16 switches, better ranking | each option alone |
+| v3 | same as v2 | adds battle calculations (`src/opal/battle_calc.py`) and a layer that compares the options |
+
+v3 needs its own cache (`opponent_pairs_v3`), so run `prepare` once before training. Any earlier opponent model or
+the player model can be the starting point. `--no-calc` and `--no-compare` switch off one part, to measure the other.
+Old v2 checkpoints can still be tested with `train --eval-only --checkpoint ...`.
 
 ## Opponent memory
 

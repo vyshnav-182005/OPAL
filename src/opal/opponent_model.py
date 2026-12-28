@@ -21,14 +21,21 @@ from public information:
 The battle-reading part (turn encoder + causal transformer) starts from the player model
 checkpoint; a new candidate-scoring head replaces its 13-slot action head.
 
+v3 adds two things to v2. Both start with no effect, so training begins exactly at the v2 model:
+
+    battle calculations : estimated damage, KO chance, speed order, ... for each option (opal.battle_calc)
+    comparing options   : a small attention layer lets each option look at the others before scoring
+
+Switch either off with --no-calc / --no-compare to measure what the other one adds.
+
 Two steps (inside WSL, from the OPAL folder, with METAMON_CACHE_DIR set):
 
     python -m opal.opponent_model prepare                     # once: builds the paired cache
     python -m opal.opponent_model train \\
-        --init-checkpoint opal_checkpoints/opponent_model_v2/best_model.pt \\
-        --output-dir opal_checkpoints/opponent_model_paired_v2
+        --init-checkpoint opal_checkpoints/opponent_model_paired_v2/best_model.pt \\
+        --output-dir opal_checkpoints/opponent_model_paired_v3
     python -m opal.opponent_model train --eval-only \\
-        --checkpoint opal_checkpoints/opponent_model_paired_v2/best_model.pt
+        --checkpoint opal_checkpoints/opponent_model_paired_v3/best_model.pt
 """
 
 import os
@@ -71,15 +78,20 @@ from opal.player_model import (
     PlayerTransformer, NUM_TEXT_TOKENS, NUM_NUMBERS, MASK_VALUE,
 )
 
+from opal.battle_calc import (
+    N_CALC_FEATS, N_TURN_FEATS, SetGuesser, TurnCalculator, summarise_usage,
+)
+
 FORMAT = "gen4ou"
 N_MOVE_CANDS = 10
 N_SWITCH_CANDS = 16
 N_CANDS = N_MOVE_CANDS + N_SWITCH_CANDS
 N_CAND_FEATS = 4          # [revealed, usage (move: P(move | species), switch: P(species on a team)), teammate score, hp]
-CACHE_VERSION = 2
+CACHE_VERSION = 3
 # v1 -> v2: switch coverage was only ~67% because unseen Pokemon were ranked by Smogon "teammates"
 # values alone (which metamon reads as |deviation from average|, not P(teammate)), and only 6 slots.
 # Ranking by usage share + teammate score with 16 slots raises it to ~82% (moves 90% -> 95% with 10).
+# v2 -> v3: same options in the same order, plus battle calculations (cand_calc, turn_calc).
 
 # target codes stored per turn
 T_NOT_TARGET = -2          # viewer forced switch / opponent action missing: not scored
@@ -95,6 +107,8 @@ ARRAYS = {
     "cand_feat": (np.float16, (N_CANDS, N_CAND_FEATS)),
     "cand_valid": (np.bool_, (N_CANDS,)),
     "baseline": (np.int8, ()),             # index of the most-used move candidate, -1 if none
+    "cand_calc": (np.float16, (N_CANDS, N_CALC_FEATS)),   # per option, see opal.battle_calc
+    "turn_calc": (np.float16, (N_TURN_FEATS,)),           # per turn: how threatened each side is
 }
 
 
@@ -135,7 +149,7 @@ def _usage_month(path_and_month):
                         if k not in ("Other", "Nothing", "")), key=lambda x: -x[1])[:16]
         mates = sorted(((pokemon_name(k), float(v)) for k, v in entry.get("teammates", {}).items()
                         if k not in ("Other", "Nothing", "")), key=lambda x: -x[1])[:40]
-        out[pokemon_name(species)] = {"moves": moves, "teammates": mates}
+        out[pokemon_name(species)] = {"moves": moves, "teammates": mates, "sets": summarise_usage(entry)}
     # share of teams that use each species this month (6 Pokemon per team)
     with open(os.path.join(root, f"{month}.json")) as f:
         raw = json.load(f)
@@ -174,6 +188,7 @@ _W = {}  # per-worker globals
 def _init_worker(usage_table, tokenizer_name):
     _W["usage"] = usage_table
     _W["months"] = sorted(usage_table.keys())
+    _W["guess"] = {}
     _W["tokenizer"] = get_tokenizer(tokenizer_name)
     _W["obs_space"] = TokenizedObservationSpace(DefaultObservationSpace(), tokenizer=_W["tokenizer"])
 
@@ -207,7 +222,7 @@ def _actor_target(state: UniversalState, action: int) -> Tuple[int, Optional[str
     return 0, None   # tera actions (gen9 only)
 
 
-def _build_side(viewer_path: str, actor_path: str, stats: Dict[str, Dict]) -> Optional[Dict[str, np.ndarray]]:
+def _build_side(viewer_path: str, actor_path: str, stats: Dict[str, Dict], guess: SetGuesser) -> Optional[Dict[str, np.ndarray]]:
     v_raw, a_raw = _load(viewer_path), _load(actor_path)
     # the final state has no action (the parser leaves a blank one)
     v_states = [UniversalState.from_dict(s) for s in v_raw["states"][:-1]]
@@ -235,6 +250,7 @@ def _build_side(viewer_path: str, actor_path: str, stats: Dict[str, Dict]) -> Op
     obs_space.reset()
     seen_hp: Dict[str, float] = {}   # opponent Pokemon seen so far -> last known HP
     seen_order: List[str] = []
+    calc = TurnCalculator(guess)
 
     for t, vs in enumerate(v_states):
         obs = obs_space.state_to_obs(vs)
@@ -246,6 +262,7 @@ def _build_side(viewer_path: str, actor_path: str, stats: Dict[str, Dict]) -> Op
             seen_order.append(opp.name)
         fainted = opp.hp_pct <= 0 or opp.status == "fnt"
         seen_hp[opp.name] = 0.0 if fainted else float(opp.hp_pct)
+        hazards = calc.observe(vs)
 
         if t not in actor_at:
             continue
@@ -293,6 +310,12 @@ def _build_side(viewer_path: str, actor_path: str, stats: Dict[str, Dict]) -> Op
                 out["cand_tok"][t, i] = _tok(nm)
                 out["cand_valid"][t, i] = True
         out["cand_feat"][t] = np.asarray(cand_feats, dtype=np.float32)
+        move_calc, switch_calc, out["turn_calc"][t] = calc.turn(
+            vs, names, [(nm, f[3]) for nm, f in zip(sw_names, sw_feats)], hazards)
+        if move_calc:
+            out["cand_calc"][t, :len(move_calc)] = move_calc
+        if switch_calc:
+            out["cand_calc"][t, N_MOVE_CANDS:N_MOVE_CANDS + len(switch_calc)] = switch_calc
         if n_moves:
             out["baseline"][t] = int(np.argmax([f[1] + 0.01 * f[0] for f in feats]))
 
@@ -312,9 +335,10 @@ def _build_battle(job):
     try:
         month = usage_month_for(_battle_date(files[0]), _W["months"])
         stats = _W["usage"][month]   # {"species": {...}, "usage_share": {...}}
+        guess = _W["guess"].setdefault(month, SetGuesser(stats["species"]))
         results = []
         for viewer, actor in ((files[0], files[1]), (files[1], files[0])):
-            ex = _build_side(viewer, actor, stats)
+            ex = _build_side(viewer, actor, stats, guess)
             if isinstance(ex, str):
                 return battle_id, [], ex
             if ex is not None:
@@ -416,6 +440,10 @@ class PairCache:
         self.meta = json.loads((cache_dir / "meta.json").read_text())
         idx = np.load(cache_dir / "index.npz")
         self.start, self.length, self.is_val = idx["start"], idx["length"], idx["is_val"]
+        if self.meta["version"] != CACHE_VERSION:
+            print(f"❌ {cache_dir} is a v{self.meta['version']} cache, but this code needs v{CACHE_VERSION}. "
+                  f"Run `python -m opal.opponent_model prepare` first.")
+            sys.exit(1)
         T = self.meta["total_turns"]
         self.arr = {k: np.memmap(cache_dir / f"{k}.bin", dtype=dt, mode="r", shape=(T, *shape))
                     for k, (dt, shape) in ARRAYS.items()}
@@ -448,6 +476,8 @@ def collate_pairs(batch: List[Dict]) -> Dict:
         "cand_feat": torch.zeros(B, T, N_CANDS, N_CAND_FEATS),
         "cand_valid": torch.zeros(B, T, N_CANDS, dtype=torch.bool),
         "baseline": torch.full((B, T), -1, dtype=torch.long),
+        "cand_calc": torch.zeros(B, T, N_CANDS, N_CALC_FEATS),
+        "turn_calc": torch.zeros(B, T, N_TURN_FEATS),
         "attention_mask": torch.zeros(B, T, dtype=torch.bool),
     }
     for i, b in enumerate(batch):
@@ -462,28 +492,85 @@ def collate_pairs(batch: List[Dict]) -> Dict:
 # 4. MODEL
 # ============================================================
 
+def _zero_linear(n_in: int, n_out: int) -> nn.Linear:
+    layer = nn.Linear(n_in, n_out)
+    nn.init.zeros_(layer.weight)
+    nn.init.zeros_(layer.bias)
+    return layer
+
+
+class CalcEncoder(nn.Module):
+    """Battle calculations -> a correction to each option's vector. Moves and switches have different
+    columns, so each gets its own first layer. The last layer starts at zero (no effect)."""
+    def __init__(self, d_model: int, hidden: int = 64):
+        super().__init__()
+        self.move_in = nn.Linear(N_CALC_FEATS + N_TURN_FEATS, hidden)
+        self.switch_in = nn.Linear(N_CALC_FEATS + N_TURN_FEATS, hidden)
+        self.out = nn.Sequential(nn.GELU(), nn.Linear(hidden, d_model), nn.GELU(), _zero_linear(d_model, d_model))
+
+    def forward(self, cand_calc, turn_calc):                                   # [N, C, F], [N, G]
+        x = torch.cat([cand_calc, turn_calc.unsqueeze(1).expand(-1, cand_calc.shape[1], -1)], -1)
+        x = torch.cat([self.move_in(x[:, :N_MOVE_CANDS]), self.switch_in(x[:, N_MOVE_CANDS:])], 1)
+        return self.out(x)
+
+
+class CompareOptions(nn.Module):
+    """Attention across the options of one turn, together with a summary of the battle so far.
+    Returns a correction to each option's vector, which starts at zero (no effect)."""
+    def __init__(self, d_model: int, n_heads: int, n_layers: int, dropout: float):
+        super().__init__()
+        layer = nn.TransformerEncoderLayer(d_model, n_heads, 2 * d_model, dropout, activation="gelu",
+                                           batch_first=True, norm_first=True)
+        self.state_proj = nn.Linear(d_model, d_model)
+        self.in_norm = nn.LayerNorm(d_model)
+        self.layers = nn.TransformerEncoder(layer, n_layers, enable_nested_tensor=False)
+        self.out = nn.Sequential(nn.LayerNorm(d_model), _zero_linear(d_model, d_model))
+
+    def forward(self, h, c, valid):                                            # [N, D], [N, C, D], [N, C]
+        x = torch.cat([self.state_proj(h).unsqueeze(1), c], 1)
+        pad = torch.cat([torch.zeros_like(valid[:, :1]), ~valid], 1)            # the summary is never masked
+        return self.out(self.layers(self.in_norm(x), src_key_padding_mask=pad)[:, 1:])
+
+
 class OpponentCandidateModel(nn.Module):
-    """Player-model backbone (reads the battle from your side) + a head that scores each
-    candidate move / switch by name, revealed flag, usage score and HP."""
-    def __init__(self, backbone: PlayerTransformer, d_model: int, tok_dim: int, dropout: float = 0.1):
+    """Player-model backbone (reads the battle from your side) + a head that scores each candidate
+    move / switch by name, revealed flag, usage score and HP (v2), battle calculations and a comparison
+    with the other options (v3)."""
+    def __init__(self, backbone: PlayerTransformer, d_model: int, tok_dim: int, dropout: float = 0.1,
+                 use_calc: bool = True, compare_layers: int = 2, n_heads: int = 8):
         super().__init__()
         self.backbone = backbone
         self.kind_emb = nn.Embedding(2, tok_dim)               # 0 = move slot, 1 = switch slot
         self.feat_proj = nn.Linear(N_CAND_FEATS, tok_dim)
         self.cand_proj = nn.Sequential(nn.Linear(2 * tok_dim, d_model), nn.GELU(), nn.Linear(d_model, d_model))
         self.score = nn.Sequential(nn.Linear(3 * d_model, d_model), nn.GELU(), nn.Dropout(dropout), nn.Linear(d_model, 1))
+        self.calc = CalcEncoder(d_model) if use_calc else None
+        self.compare = CompareOptions(d_model, n_heads, compare_layers, dropout) if compare_layers > 0 else None
         self.register_buffer("cand_kind", torch.tensor([0] * N_MOVE_CANDS + [1] * N_SWITCH_CANDS), persistent=False)
 
     def head_parameters(self):
         return [p for n, p in self.named_parameters() if not n.startswith("backbone.")]
 
-    def forward(self, tokens, numbers, attention_mask, cand_tok, cand_feat, cand_valid):
+    def forward(self, tokens, numbers, attention_mask, cand_tok, cand_feat, cand_valid, cand_calc, turn_calc):
+        """Scores [B, T, C]. Turns without options (padding, forced switches) stay fully masked."""
         h = self.backbone.encode(tokens, numbers, attention_mask)             # [B, T, D]
-        name = self.backbone.turn_encoder.tok_emb(cand_tok)                    # [B, T, C, tok] (shared, pretrained)
+        logits = torch.full(cand_valid.shape, MASK_VALUE, device=h.device)
+        sel = cand_valid.any(-1)                                               # only real turns: [N]
+        if sel.any():
+            out = self.score_options(h[sel], cand_tok[sel], cand_feat[sel], cand_valid[sel],
+                                     cand_calc[sel], turn_calc[sel])
+            logits[sel] = out.float()
+        return logits.masked_fill(~cand_valid, MASK_VALUE)
+
+    def score_options(self, h, cand_tok, cand_feat, cand_valid, cand_calc, turn_calc):
+        name = self.backbone.turn_encoder.tok_emb(cand_tok)                    # [N, C, tok] (shared, pretrained)
         c = self.cand_proj(torch.cat([name + self.kind_emb(self.cand_kind), self.feat_proj(cand_feat)], -1))
-        hc = h.unsqueeze(2).expand_as(c)
-        logits = self.score(torch.cat([hc, c, hc * c], -1)).squeeze(-1)       # [B, T, C]
-        return logits.float().masked_fill(~cand_valid, MASK_VALUE)
+        if self.calc is not None:
+            c = c + self.calc(cand_calc, turn_calc)
+        if self.compare is not None:
+            c = c + self.compare(h, c, cand_valid)
+        hc = h.unsqueeze(1).expand_as(c)
+        return self.score(torch.cat([hc, c, hc * c], -1)).squeeze(-1)          # [N, C]
 
 
 def build_model(args, device) -> Tuple[OpponentCandidateModel, Dict]:
@@ -500,7 +587,12 @@ def build_model(args, device) -> Tuple[OpponentCandidateModel, Dict]:
         d_ff=bb_cfg["d_model"] * 4, dropout=bb_cfg.get("dropout", 0.1),
         max_seq_len=bb_cfg["max_seq_len"], tok_dim=bb_cfg.get("tok_dim", 32),
     )
-    model = OpponentCandidateModel(backbone, bb_cfg["d_model"], bb_cfg.get("tok_dim", 32), args.dropout)
+    if args.checkpoint:                       # v1/v2 checkpoints have no "head" entry: neither v3 part
+        head = cfg.get("head", {"use_calc": False, "compare_layers": 0})
+    else:
+        head = {"use_calc": args.use_calc, "compare_layers": args.compare_layers}
+    model = OpponentCandidateModel(backbone, bb_cfg["d_model"], bb_cfg.get("tok_dim", 32), args.dropout,
+                                   n_heads=bb_cfg["n_heads"], **head)
     if args.checkpoint:                       # a saved opponent model
         model.load_state_dict(ckpt["model_state_dict"])
         print(f"📂 Loaded opponent model from {src} (epoch {ckpt.get('epoch')})")
@@ -508,14 +600,15 @@ def build_model(args, device) -> Tuple[OpponentCandidateModel, Dict]:
         own = model.state_dict()
         sd = {k: v for k, v in ckpt["model_state_dict"].items() if k in own and own[k].shape == v.shape}
         skipped = sorted(k for k in ckpt["model_state_dict"] if k not in sd)
-        model.load_state_dict(sd, strict=False)
+        new = sorted({k.split(".")[0] for k in model.load_state_dict(sd, strict=False).missing_keys})
         print(f"📂 Initialised from opponent model {src} (epoch {ckpt.get('epoch')}); "
-              f"re-initialised (shape changed): {skipped}")
+              f"new parts: {new or 'none'}; not reused: {skipped or 'none'}")
     else:                                     # start from the player model
         sd = {k: v for k, v in ckpt["model_state_dict"].items() if not k.startswith("action_head.")}
         missing, unexpected = backbone.load_state_dict(sd, strict=False)
         print(f"📂 Backbone initialised from player model {src} (epoch {ckpt.get('epoch')}); "
               f"new/unused keys: {missing} / {unexpected}")
+    model.head_config = head
     return model.to(device), {k: bb_cfg[k] for k in ("vocab_size", "d_model", "n_heads", "n_layers", "max_seq_len")
                               if k in bb_cfg} | {"tok_dim": bb_cfg.get("tok_dim", 32), "action_dim": bb_cfg.get("action_dim", 13)}
 
@@ -589,7 +682,7 @@ def run_epoch(model, loader, device, args, optimizer=None, scheduler=None):
         b = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
         with torch.set_grad_enabled(train), torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
             logits = model(b["tokens"], b["numbers"], b["attention_mask"],
-                           b["cand_tok"], b["cand_feat"], b["cand_valid"])
+                           b["cand_tok"], b["cand_feat"], b["cand_valid"], b["cand_calc"], b["turn_calc"])
         logits = logits.float()
         sel = b["target"] >= 0
         if sel.any():
@@ -662,6 +755,7 @@ def train(args):
     out.mkdir(parents=True, exist_ok=True)
     config = {k: v for k, v in vars(args).items() if k != "func"}
     config["backbone"] = bb_cfg
+    config["head"] = model.head_config
     config["cache"] = {k: cache.meta[k] for k in ("version", "tokenizer", "total_turns", "examples")}
     (out / "config.json").write_text(json.dumps(config, indent=2, default=str))
 
@@ -713,7 +807,11 @@ def main():
     pt.add_argument("--init-checkpoint", type=str, default=None,
                     help="Player model or earlier opponent model checkpoint to start from")
     pt.add_argument("--checkpoint", type=str, default=None, help="Opponent model checkpoint (for --eval-only)")
-    pt.add_argument("--output-dir", type=str, default="opal_checkpoints/opponent_model_paired_v2")
+    pt.add_argument("--output-dir", type=str, default="opal_checkpoints/opponent_model_paired_v3")
+    pt.add_argument("--no-calc", dest="use_calc", action="store_false", help="Leave out the battle calculations")
+    pt.add_argument("--compare-layers", type=int, default=2, help="Attention layers that compare the options")
+    pt.add_argument("--no-compare", dest="compare_layers", action="store_const", const=0,
+                    help="Score every option on its own, as v2 does")
     pt.add_argument("--epochs", type=int, default=6)
     pt.add_argument("--freeze-epochs", type=int, default=1, help="Epochs where only the new head trains")
     pt.add_argument("--batch-size", type=int, default=32)
