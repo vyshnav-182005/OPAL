@@ -10,6 +10,7 @@ OPAL/
   scripts/              One-off tools: diagnostics, replay inspection, dataloader example
   notebooks/            Exploration notebooks (outputs stripped on commit)
   docs/                 Design notes and write-ups
+  tests/                Unit tests (`python -m unittest discover tests`)
   external/jg-metamon   Git submodule: our fork of jg-metamon (branch `opal`)
   requirements.txt      Python dependencies
 ```
@@ -42,6 +43,20 @@ python -m opal.opponent_model prepare
 python -m opal.opponent_model train --init-checkpoint opal_checkpoints/opponent_model_v2/best_model.pt
 python scripts/run_diagnostics.py
 ```
+
+## Opponent memory
+
+`src/opal/opponent_memory.py` keeps one SQLite file of past opponents (Pokemon and moves they revealed, lead,
+switch rate, result, plus totals per player) and finds the most similar ones. It needs no GPU.
+
+```bash
+python -m opal.opponent_memory build       # fill it from the training replays (validation battles stay out)
+python -m opal.opponent_memory evaluate    # tune on training battles, then test on validation battles
+python -m opal.opponent_memory lookup tyranitar:stoneedge skarmory
+```
+
+The database is `$METAMON_CACHE_DIR/opal/opponent_memory.sqlite`. During a battle it is only read; call
+`OpponentMemory.add_record` once when the battle ends.
 
 ## Working on jg-metamon
 
