@@ -222,7 +222,9 @@ def _actor_target(state: UniversalState, action: int) -> Tuple[int, Optional[str
     return 0, None   # tera actions (gen9 only)
 
 
-def _build_side(viewer_path: str, actor_path: str, stats: Dict[str, Dict], guess: SetGuesser) -> Optional[Dict[str, np.ndarray]]:
+def _build_side(viewer_path: str, actor_path: str, stats: Dict[str, Dict], guess: SetGuesser,
+                observer=None) -> Optional[Dict[str, np.ndarray]]:
+    """`observer` (see opal.team_belief) is shown every state and every turn's options, and can add arrays."""
     v_raw, a_raw = _load(viewer_path), _load(actor_path)
     # the final state has no action (the parser leaves a blank one)
     v_states = [UniversalState.from_dict(s) for s in v_raw["states"][:-1]]
@@ -263,6 +265,8 @@ def _build_side(viewer_path: str, actor_path: str, stats: Dict[str, Dict], guess
         fainted = opp.hp_pct <= 0 or opp.status == "fnt"
         seen_hp[opp.name] = 0.0 if fainted else float(opp.hp_pct)
         hazards = calc.observe(vs)
+        if observer is not None:
+            observer.state(vs)
 
         if t not in actor_at:
             continue
@@ -284,7 +288,7 @@ def _build_side(viewer_path: str, actor_path: str, stats: Dict[str, Dict], guess
                 names.append(m); kinds.append(1); feats.append((0.0, p, 0.0, 0.0))
         n_moves = len(names)
 
-        sw_names, sw_feats = [], []
+        sw_names, sw_feats, mate_score = [], [], {}
         if vs.opponents_remaining > 1:                         # public: they still have a bench
             mate_score = defaultdict(float)
             for mon in seen_order:
@@ -319,12 +323,16 @@ def _build_side(viewer_path: str, actor_path: str, stats: Dict[str, Dict], guess
         if n_moves:
             out["baseline"][t] = int(np.argmax([f[1] + 0.01 * f[0] for f in feats]))
 
+        if observer is not None:
+            observer.options(t, vs, cand_names, kind, name, seen_hp, calc, hazards, usage_moves, share, mate_score)
         if kind == 0:
             continue
         out["target_kind"][t] = kind
         lo, hi = (0, N_MOVE_CANDS) if kind == 1 else (N_MOVE_CANDS, N_CANDS)
         idx = [i for i in range(lo, hi) if cand_names[i] == name]
         out["target"][t] = idx[0] if idx else T_NOT_COVERED
+    if observer is not None:
+        out.update(observer.arrays(T))
     return out
 
 
@@ -508,9 +516,9 @@ class CalcEncoder(nn.Module):
         self.switch_in = nn.Linear(N_CALC_FEATS + N_TURN_FEATS, hidden)
         self.out = nn.Sequential(nn.GELU(), nn.Linear(hidden, d_model), nn.GELU(), _zero_linear(d_model, d_model))
 
-    def forward(self, cand_calc, turn_calc):                                   # [N, C, F], [N, G]
+    def forward(self, cand_calc, turn_calc, n_moves: int = N_MOVE_CANDS):      # [N, C, F], [N, G]
         x = torch.cat([cand_calc, turn_calc.unsqueeze(1).expand(-1, cand_calc.shape[1], -1)], -1)
-        x = torch.cat([self.move_in(x[:, :N_MOVE_CANDS]), self.switch_in(x[:, N_MOVE_CANDS:])], 1)
+        x = torch.cat([self.move_in(x[:, :n_moves]), self.switch_in(x[:, n_moves:])], 1)
         return self.out(x)
 
 
@@ -546,7 +554,6 @@ class OpponentCandidateModel(nn.Module):
         self.score = nn.Sequential(nn.Linear(3 * d_model, d_model), nn.GELU(), nn.Dropout(dropout), nn.Linear(d_model, 1))
         self.calc = CalcEncoder(d_model) if use_calc else None
         self.compare = CompareOptions(d_model, n_heads, compare_layers, dropout) if compare_layers > 0 else None
-        self.register_buffer("cand_kind", torch.tensor([0] * N_MOVE_CANDS + [1] * N_SWITCH_CANDS), persistent=False)
 
     def head_parameters(self):
         return [p for n, p in self.named_parameters() if not n.startswith("backbone.")]
@@ -562,11 +569,13 @@ class OpponentCandidateModel(nn.Module):
             logits[sel] = out.float()
         return logits.masked_fill(~cand_valid, MASK_VALUE)
 
-    def score_options(self, h, cand_tok, cand_feat, cand_valid, cand_calc, turn_calc):
+    def score_options(self, h, cand_tok, cand_feat, cand_valid, cand_calc, turn_calc, n_moves: int = N_MOVE_CANDS):
+        """Options are `n_moves` moves followed by switches. The counts may differ from the cache's 10 + 16."""
+        kind = (torch.arange(cand_tok.shape[1], device=cand_tok.device) >= n_moves).long()
         name = self.backbone.turn_encoder.tok_emb(cand_tok)                    # [N, C, tok] (shared, pretrained)
-        c = self.cand_proj(torch.cat([name + self.kind_emb(self.cand_kind), self.feat_proj(cand_feat)], -1))
+        c = self.cand_proj(torch.cat([name + self.kind_emb(kind), self.feat_proj(cand_feat)], -1))
         if self.calc is not None:
-            c = c + self.calc(cand_calc, turn_calc)
+            c = c + self.calc(cand_calc, turn_calc, n_moves)
         if self.compare is not None:
             c = c + self.compare(h, c, cand_valid)
         hc = h.unsqueeze(1).expand_as(c)
